@@ -236,6 +236,42 @@ static int ObjectDetection_Blacklisted(const char* label) {
     return 0;
 }
 
+/* Ceiling (Fisheye) COG: estimated floor-contact point of an upright person seen by an
+ * overhead fisheye camera. A standing person appears as a strip pointing at the image
+ * center (500,500) with the feet at its inner end, so the point moves from the box center
+ * straight toward the image center, never past the box edge or the image center:
+ *  - Along an axis the box edge is the feet. Around a diagonal strip the axis-aligned box
+ *    reaches past the feet by (width / 2) * tan(angle to the nearest axis); the width is
+ *    estimated as CEILING_COG_WIDTH_FRACTION of the strip's length + width, which is
+ *    (w + h) / (|ux| + |uy|).
+ *  - Near the image center the head and shoulders fill the box and hide the feet, so the
+ *    shift ramps in with sqrt(distance / CEILING_COG_RAMP_DISTANCE).
+ * Kundportal's "Towards image center" (ActivityMapsHelper.cs, shapes.js) recomputes the
+ * same point from the published box; keep the constants and math in sync. */
+#define CEILING_COG_RAMP_DISTANCE  200.0
+#define CEILING_COG_WIDTH_FRACTION 0.15
+
+static void od_ceiling_cog(int x, int y, int w, int h, int *cx, int *cy) {
+    double px = x + w / 2.0;
+    double py = y + h / 2.0;
+    double dx = 500.0 - px;
+    double dy = 500.0 - py;
+    double dist = sqrt(dx * dx + dy * dy);
+    if (dist >= 1e-6) {
+        double ax = fabs(dx) / dist;
+        double ay = fabs(dy) / dist;
+        double edge = fmin(ax > 1e-9 ? w / 2.0 / ax : HUGE_VAL,
+                           ay > 1e-9 ? h / 2.0 / ay : HUGE_VAL);
+        double inset = CEILING_COG_WIDTH_FRACTION * (w + h) / (ax + ay) / 2.0 * fmin(ax, ay) / fmax(ax, ay);
+        double ramp = sqrt(fmin(1.0, dist / CEILING_COG_RAMP_DISTANCE));
+        double shift = fmin(dist, ramp * fmax(0.0, edge - inset));
+        px += shift * dx / dist;
+        py += shift * dy / dist;
+    }
+    *cx = (int)lround(fmin(1000.0, fmax(0.0, px)));
+    *cy = (int)lround(fmin(1000.0, fmax(0.0, py)));
+}
+
 static void rotate_bbox(int x, int y, int w, int h, int *rx, int *ry, int *rw, int *rh, int rotation) {
     switch (rotation) {
         case 0:
@@ -693,26 +729,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             cx = rx + rw / 2;
             cy = ry + rh / 2;
         } else if (config_cog == 2) {
-            // Ceiling (Fisheye): shift object center toward image center,
-            // proportional to distance from image center.
-            // Image center is at (500, 500) in normalized 0-1000 space.
-            double ocx = rx + rw / 2.0;
-            double ocy = ry + rh / 2.0;
-            double dx = 500.0 - ocx;
-            double dy = 500.0 - ocy;
-            double dist = sqrt(dx * dx + dy * dy);
-            if (dist > 0.5) {
-                double r = (double)(rw > rh ? rw : rh) / 2.0 * (dist / 500.0);
-                cx = (int)(ocx + r * dx / dist);
-                cy = (int)(ocy + r * dy / dist);
-                if (cx <    0) cx =    0;
-                if (cx > 1000) cx = 1000;
-                if (cy <    0) cy =    0;
-                if (cy > 1000) cy = 1000;
-            } else {
-                cx = (int)ocx;
-                cy = (int)ocy;
-            }
+            od_ceiling_cog(rx, ry, rw, rh, &cx, &cy);
         } else {
             // Bottom-center (feet / wheels)
             cx = rx + rw / 2;
