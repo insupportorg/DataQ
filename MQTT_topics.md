@@ -140,7 +140,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 | `class` | String | Detected class label |
 | `confidence` | Integer | Confidence 0–100 |
 | `x`, `y`, `w`, `h` | Integer | Bounding box in [0,1000] view space |
-| `cx`, `cy` | Integer | Center-of-gravity (bottom-center of box) |
+| `cx`, `cy` | Integer | Center-of-gravity, per the scene `cog` setting: box center, bottom-center, or estimated feet (Ceiling / Fisheye (feet)) |
 | `age` | Float | Total seconds in scene |
 | `idle` | Float | Seconds since last significant movement |
 | `distance` | Float | Percent of 2D view traversed |

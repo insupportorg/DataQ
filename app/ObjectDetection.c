@@ -122,6 +122,7 @@ static int config_tracker_confidence = 1;
 static int config_min_confidence = 50;
 static int config_cog = 0;
 static int config_rotation = 0;
+static double config_aspect = 1.0;
 static int config_max_idle = 0;
 static int config_min_height = 10;
 static int config_max_height = 800;
@@ -236,40 +237,63 @@ static int ObjectDetection_Blacklisted(const char* label) {
     return 0;
 }
 
-/* Ceiling (Fisheye) COG: estimated floor-contact point of an upright person seen by an
- * overhead fisheye camera. A standing person appears as a strip pointing at the image
- * center (500,500) with the feet at its inner end, so the point moves from the box center
- * straight toward the image center, never past the box edge or the image center:
- *  - Along an axis the box edge is the feet. Around a diagonal strip the axis-aligned box
- *    reaches past the feet by (width / 2) * tan(angle to the nearest axis); the width is
- *    estimated as CEILING_COG_WIDTH_FRACTION of the strip's length + width, which is
- *    (w + h) / (|ux| + |uy|).
- *  - Near the image center the head and shoulders fill the box and hide the feet, so the
- *    shift ramps in with sqrt(distance / CEILING_COG_RAMP_DISTANCE).
+/* Ceiling / Fisheye (feet) COG: estimated floor-contact point of an upright person seen by
+ * an overhead fisheye camera. A standing person appears as a strip pointing at the image
+ * center with the feet at its inner end, so the point moves from the box center straight
+ * toward the image center by the smaller of two estimates:
+ *  - Feet: up to the box edge, less the feet radius and, around a diagonal strip, the
+ *    axis-aligned box's overhang past the feet. Both scale with the person's estimated
+ *    half-width, CEILING_COG_WIDTH_FRACTION of the strip's length + width, which is
+ *    (w + h) / (|ux| + |uy|): the overhang is half-width * tan(angle to the nearest axis), the
+ *    feet radius CEILING_COG_FEET_FRACTION of the half-width, fading out toward the diagonal.
+ *    Near the image center the head and shoulders reach further in than the feet, so this
+ *    ramps in with sqrt(distance / CEILING_COG_RAMP_DISTANCE).
+ *  - Nadir: right under the camera the feet sit at a fixed fraction of the box center's
+ *    distance, CEILING_COG_NADIR_SIZE / (CEILING_COG_NADIR_SIZE + half the box size). A
+ *    larger box means the head is closer to the lens, so the feet lag further behind. The
+ *    point keeps moving with the person and never reaches or passes the image center.
+ * Distances from the image center stand for viewing angles, so the constants hold for any
+ * camera height. The math runs in units of the frame height, with x scaled by the frame's
+ * width / height (aspect), so the fisheye circle stays round on non-square frames.
  * Kundportal's "Towards image center" (ActivityMapsHelper.cs, shapes.js) recomputes the
  * same point from the published box; keep the constants and math in sync. */
-#define CEILING_COG_RAMP_DISTANCE  200.0
+#define CEILING_COG_RAMP_DISTANCE  150.0
 #define CEILING_COG_WIDTH_FRACTION 0.15
+#define CEILING_COG_FEET_FRACTION  0.4
+#define CEILING_COG_NADIR_SIZE     50.0
 
-static void od_ceiling_cog(int x, int y, int w, int h, int *cx, int *cy) {
-    double px = x + w / 2.0;
-    double py = y + h / 2.0;
-    double dx = 500.0 - px;
-    double dy = 500.0 - py;
-    double dist = sqrt(dx * dx + dy * dy);
+static void od_ceiling_cog(int x, int y, int w, int h, double aspect, int *cx, int *cy) {
+    double bw = w * aspect;
+    double bh = h;
+    double px = (x + w / 2.0 - 500.0) * aspect;
+    double py = y + h / 2.0 - 500.0;
+    double dist = sqrt(px * px + py * py);
     if (dist >= 1e-6) {
-        double ax = fabs(dx) / dist;
-        double ay = fabs(dy) / dist;
-        double edge = fmin(ax > 1e-9 ? w / 2.0 / ax : HUGE_VAL,
-                           ay > 1e-9 ? h / 2.0 / ay : HUGE_VAL);
-        double inset = CEILING_COG_WIDTH_FRACTION * (w + h) / (ax + ay) / 2.0 * fmin(ax, ay) / fmax(ax, ay);
+        double ax = fabs(px) / dist;
+        double ay = fabs(py) / dist;
+        double edge = fmin(ax > 1e-9 ? bw / 2.0 / ax : HUGE_VAL,
+                           ay > 1e-9 ? bh / 2.0 / ay : HUGE_VAL);
+        double tan_angle = fmin(ax, ay) / fmax(ax, ay);
+        double half_width = CEILING_COG_WIDTH_FRACTION * (bw + bh) / (ax + ay) / 2.0;
+        double inset = half_width * (tan_angle + CEILING_COG_FEET_FRACTION * (1.0 - tan_angle));
         double ramp = sqrt(fmin(1.0, dist / CEILING_COG_RAMP_DISTANCE));
-        double shift = fmin(dist, ramp * fmax(0.0, edge - inset));
-        px += shift * dx / dist;
-        py += shift * dy / dist;
+        double half_size = (bw + bh) / 4.0;
+        double shift = fmin(ramp * fmax(0.0, edge - inset),
+                            dist * half_size / (CEILING_COG_NADIR_SIZE + half_size));
+        px -= shift * px / dist;
+        py -= shift * py / dist;
     }
-    *cx = (int)lround(fmin(1000.0, fmax(0.0, px)));
-    *cy = (int)lround(fmin(1000.0, fmax(0.0, py)));
+    *cx = (int)lround(fmin(1000.0, fmax(0.0, 500.0 + px / aspect)));
+    *cy = (int)lround(fmin(1000.0, fmax(0.0, 500.0 + py)));
+}
+
+/* Width / height of the frame the [0..1000] boxes span: the sensor aspect (e.g. "16:9"),
+ * turned by a 90 or 270 degree rotation, as the UI sizes its video view. 1 when unknown. */
+static double od_frame_aspect(const char *aspect, int rotation) {
+    int w = 0, h = 0;
+    if (!aspect || sscanf(aspect, "%d:%d", &w, &h) != 2 || w <= 0 || h <= 0)
+        return 1.0;
+    return (rotation == 90 || rotation == 270) ? (double)h / w : (double)w / h;
 }
 
 static void rotate_bbox(int x, int y, int w, int h, int *rx, int *ry, int *rw, int *rh, int rotation) {
@@ -313,6 +337,7 @@ void ObjectDetection_Config(cJSON* data) {
     config_min_confidence = cJSON_GetObjectItem(data, "confidence") ? cJSON_GetObjectItem(data, "confidence")->valueint : 40;
     config_cog = cJSON_GetObjectItem(data, "cog") ? cJSON_GetObjectItem(data, "cog")->valueint : 0;
     config_rotation = cJSON_GetObjectItem(data, "rotation") ? cJSON_GetObjectItem(data, "rotation")->valueint : 0;
+    config_aspect = od_frame_aspect(ACAP_DEVICE_Prop("aspect"), config_rotation);
     config_tracker_confidence = cJSON_GetObjectItem(data, "tracker_confidence") ? cJSON_GetObjectItem(data, "tracker_confidence")->valueint : 1;
     config_max_idle = cJSON_GetObjectItem(data, "maxIdle") ? cJSON_GetObjectItem(data, "maxIdle")->valueint : 0;
     config_blacklist = cJSON_GetObjectItem(data, "ignoreClass") ? cJSON_GetObjectItem(data, "ignoreClass") : cJSON_CreateArray();
@@ -729,7 +754,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             cx = rx + rw / 2;
             cy = ry + rh / 2;
         } else if (config_cog == 2) {
-            od_ceiling_cog(rx, ry, rw, rh, &cx, &cy);
+            od_ceiling_cog(rx, ry, rw, rh, config_aspect, &cx, &cy);
         } else {
             // Bottom-center (feet / wheels)
             cx = rx + rw / 2;
