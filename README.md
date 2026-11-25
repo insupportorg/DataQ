@@ -155,7 +155,7 @@ MQTT Heartbeat published every 15 minutes
 | **class**  | `string` | Semantic classification label (e.g., `"Person"`, `"Car"`, `"Bike"`, `"Bag"`). Primary field to identify object categories for business logic (counts, alerts, analytics). |
 | **active** | `boolean` | Indicates whether the object is currently visible/trackable. Useful for knowing when objects have exited the scene. |
 | **x, y, w, h** | `int` (pixels) | Bounding box rectangle: top‑left `(x,y)` position and box size `(w,h)`. Used to draw boxes in UIs or compute relative object size. |
-| **cx, cy** | `int` (pixels, normalized 0–1000 optional) | Object’s positional anchor point (center or bottom‑center). Used for tracking paths, heat maps, and trajectory analyses. |
+| **cx, cy** | `int` (pixels, normalized 0–1000 optional) | Object’s positional anchor point (center, bottom‑center, or the estimated feet with **Ceiling / Fisheye (feet)**). Used for tracking paths, heat maps, and trajectory analyses. |
 | **dx, dy** | `int` (pixels or normalized units) | Net displacement `(current − initial)` in X and Y directions. Indicates travel direction: `dx > 0 = right`, `dy > 0 = down`. Useful for direction/flow detection. |
 | **birth**  | `int` (epoch seconds/milliseconds) | Timestamp when the object first appeared. Used for age/duration calculations. |
 | **bx, by** | `int` (pixels) | Position coordinates where the object first entered the scene. Can be used for entry‑point analysis. |
@@ -313,6 +313,15 @@ For VMS (Video Management Systems), a stateful event "anomaly" will be fired and
 ***
 
 ## History
+
+### 3.3.1-ins
+
+**Ceiling / Fisheye (feet) COG** — the Ceiling / Fisheye COG mode (`cog: 2`) is renamed and now estimates the feet of an upright person under an overhead fisheye camera:
+- The anchor moves from the box center straight toward the image center, up to the box edge less the feet radius. On diagonals it also stops short of the corner the box overhangs. It ramps in near the image center, where the head and shoulders reach further in than the feet.
+- Right under the camera the anchor keeps a share of the box center's offset (smaller for larger boxes), so people near the nadir keep moving instead of collapsing onto the image center.
+- On non-square frames the device aspect ratio (and a 90°/270° rotation) is taken into account, so the fisheye circle stays round.
+- In a simulated ceiling fisheye (2.5–5 m ceilings, people 1.2–1.95 m) the distance from the anchor to the feet drops from 15.8 to 1.7 on average (worst 74 to 7), in [0..1000] units.
+- **Upgrade note:** installs already using `cog: 2` get different `cx`/`cy`. Points move about 16 units on average and up to about 75, most in the inner half of the image. Review AOI and exclusion polygons, occupancy areas and perspective cutoffs that were drawn around the old points. The mode assumes a person, so for other classes the point lands near the inner end of the box.
 
 ### 3.3.0 Jun 23, 2026
 

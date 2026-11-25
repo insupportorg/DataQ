@@ -122,6 +122,7 @@ static int config_tracker_confidence = 1;
 static int config_min_confidence = 50;
 static int config_cog = 0;
 static int config_rotation = 0;
+static double config_aspect = 1.0;
 static int config_max_idle = 0;
 static int config_min_height = 10;
 static int config_max_height = 800;
@@ -236,6 +237,65 @@ static int ObjectDetection_Blacklisted(const char* label) {
     return 0;
 }
 
+/* Ceiling / Fisheye (feet) COG: estimated floor-contact point of an upright person seen by
+ * an overhead fisheye camera. A standing person appears as a strip pointing at the image
+ * center with the feet at its inner end, so the point moves from the box center straight
+ * toward the image center by the smaller of two estimates:
+ *  - Feet: up to the box edge, less the feet radius and, around a diagonal strip, the
+ *    axis-aligned box's overhang past the feet. Both scale with the person's estimated
+ *    half-width, CEILING_COG_WIDTH_FRACTION of the strip's length + width, which is
+ *    (w + h) / (|ux| + |uy|): the overhang is half-width * tan(angle to the nearest axis), the
+ *    feet radius CEILING_COG_FEET_FRACTION of the half-width, fading out toward the diagonal.
+ *    Near the image center the head and shoulders reach further in than the feet, so this
+ *    ramps in with sqrt(distance / CEILING_COG_RAMP_DISTANCE).
+ *  - Nadir: right under the camera the feet sit at a fixed fraction of the box center's
+ *    distance, CEILING_COG_NADIR_SIZE / (CEILING_COG_NADIR_SIZE + half the box size). A
+ *    larger box means the head is closer to the lens, so the feet lag further behind. The
+ *    point keeps moving with the person and never reaches or passes the image center.
+ * Distances from the image center stand for viewing angles, so the constants hold for any
+ * camera height. The math runs in units of the frame height, with x scaled by the frame's
+ * width / height (aspect), so the fisheye circle stays round on non-square frames.
+ * Kundportal's "Towards image center" (ActivityMapsHelper.cs, shapes.js) recomputes the
+ * same point from the published box; keep the constants and math in sync. */
+#define CEILING_COG_RAMP_DISTANCE  150.0
+#define CEILING_COG_WIDTH_FRACTION 0.15
+#define CEILING_COG_FEET_FRACTION  0.4
+#define CEILING_COG_NADIR_SIZE     50.0
+
+static void od_ceiling_cog(int x, int y, int w, int h, double aspect, int *cx, int *cy) {
+    double bw = w * aspect;
+    double bh = h;
+    double px = (x + w / 2.0 - 500.0) * aspect;
+    double py = y + h / 2.0 - 500.0;
+    double dist = sqrt(px * px + py * py);
+    if (dist >= 1e-6) {
+        double ax = fabs(px) / dist;
+        double ay = fabs(py) / dist;
+        double edge = fmin(ax > 1e-9 ? bw / 2.0 / ax : HUGE_VAL,
+                           ay > 1e-9 ? bh / 2.0 / ay : HUGE_VAL);
+        double tan_angle = fmin(ax, ay) / fmax(ax, ay);
+        double half_width = CEILING_COG_WIDTH_FRACTION * (bw + bh) / (ax + ay) / 2.0;
+        double inset = half_width * (tan_angle + CEILING_COG_FEET_FRACTION * (1.0 - tan_angle));
+        double ramp = sqrt(fmin(1.0, dist / CEILING_COG_RAMP_DISTANCE));
+        double half_size = (bw + bh) / 4.0;
+        double shift = fmin(ramp * fmax(0.0, edge - inset),
+                            dist * half_size / (CEILING_COG_NADIR_SIZE + half_size));
+        px -= shift * px / dist;
+        py -= shift * py / dist;
+    }
+    *cx = (int)lround(fmin(1000.0, fmax(0.0, 500.0 + px / aspect)));
+    *cy = (int)lround(fmin(1000.0, fmax(0.0, 500.0 + py)));
+}
+
+/* Width / height of the frame the [0..1000] boxes span: the sensor aspect (e.g. "16:9"),
+ * turned by a 90 or 270 degree rotation, as the UI sizes its video view. 1 when unknown. */
+static double od_frame_aspect(const char *aspect, int rotation) {
+    int w = 0, h = 0;
+    if (!aspect || sscanf(aspect, "%d:%d", &w, &h) != 2 || w <= 0 || h <= 0)
+        return 1.0;
+    return (rotation == 90 || rotation == 270) ? (double)h / w : (double)w / h;
+}
+
 static void rotate_bbox(int x, int y, int w, int h, int *rx, int *ry, int *rw, int *rh, int rotation) {
     switch (rotation) {
         case 0:
@@ -277,6 +337,7 @@ void ObjectDetection_Config(cJSON* data) {
     config_min_confidence = cJSON_GetObjectItem(data, "confidence") ? cJSON_GetObjectItem(data, "confidence")->valueint : 40;
     config_cog = cJSON_GetObjectItem(data, "cog") ? cJSON_GetObjectItem(data, "cog")->valueint : 0;
     config_rotation = cJSON_GetObjectItem(data, "rotation") ? cJSON_GetObjectItem(data, "rotation")->valueint : 0;
+    config_aspect = od_frame_aspect(ACAP_DEVICE_Prop("aspect"), config_rotation);
     config_tracker_confidence = cJSON_GetObjectItem(data, "tracker_confidence") ? cJSON_GetObjectItem(data, "tracker_confidence")->valueint : 1;
     config_max_idle = cJSON_GetObjectItem(data, "maxIdle") ? cJSON_GetObjectItem(data, "maxIdle")->valueint : 0;
     config_blacklist = cJSON_GetObjectItem(data, "ignoreClass") ? cJSON_GetObjectItem(data, "ignoreClass") : cJSON_CreateArray();
@@ -693,26 +754,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             cx = rx + rw / 2;
             cy = ry + rh / 2;
         } else if (config_cog == 2) {
-            // Ceiling (Fisheye): shift object center toward image center,
-            // proportional to distance from image center.
-            // Image center is at (500, 500) in normalized 0-1000 space.
-            double ocx = rx + rw / 2.0;
-            double ocy = ry + rh / 2.0;
-            double dx = 500.0 - ocx;
-            double dy = 500.0 - ocy;
-            double dist = sqrt(dx * dx + dy * dy);
-            if (dist > 0.5) {
-                double r = (double)(rw > rh ? rw : rh) / 2.0 * (dist / 500.0);
-                cx = (int)(ocx + r * dx / dist);
-                cy = (int)(ocy + r * dy / dist);
-                if (cx <    0) cx =    0;
-                if (cx > 1000) cx = 1000;
-                if (cy <    0) cy =    0;
-                if (cy > 1000) cy = 1000;
-            } else {
-                cx = (int)ocx;
-                cy = (int)ocy;
-            }
+            od_ceiling_cog(rx, ry, rw, rh, config_aspect, &cx, &cy);
         } else {
             // Bottom-center (feet / wheels)
             cx = rx + rw / 2;
