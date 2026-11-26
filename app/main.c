@@ -1184,34 +1184,31 @@ int lasty_detections_was_empty = 0;
 /*
  * Latest detection list for the web UI overlay, served by
  * GET objectdetections?list=1 when the browser has no MQTT WebSocket.
- * Written by Detections_Data on the main loop (the scene-change reset is
- * queued there too, see ObjectDetection_Config), read on the FastCGI
- * thread, so all access goes through the lock. The list is only serialized while
- * a client has polled within DETECTIONS_SNAPSHOT_IDLE_US.
+ * Detections_Data hands each list over on the main loop (ObjectDetection
+ * dispatches its callbacks there), and the FastCGI thread prints it, so all
+ * access goes through the lock. The list is kept, not printed, per frame:
+ * only a poll pays for the JSON. Lists are only kept while a client has
+ * polled within DETECTIONS_SNAPSHOT_IDLE_US.
  */
 #define DETECTIONS_SNAPSHOT_IDLE_US (5 * G_USEC_PER_SEC)
 G_LOCK_DEFINE_STATIC(detections_snapshot);
-static char  *detections_snapshot = NULL;      /* JSON array, owned */
+static cJSON *detections_snapshot = NULL;      /* latest list, owned */
 static gint64 detections_snapshot_time = 0;    /* monotonic us */
 static gint64 detections_snapshot_polled = 0;  /* monotonic us of last poll */
 
-static void Detections_Snapshot_Update(cJSON *list) {
+/* Takes ownership of list: keeps it as the snapshot, or frees it when no one polls */
+static void Detections_Snapshot_Keep(cJSON *list) {
     gint64 now = g_get_monotonic_time();
     G_LOCK(detections_snapshot);
     gboolean wanted = detections_snapshot_polled &&
                       (now - detections_snapshot_polled) < DETECTIONS_SNAPSHOT_IDLE_US;
+    cJSON *old = detections_snapshot;
+    detections_snapshot = wanted ? list : NULL;
+    detections_snapshot_time = wanted ? now : 0;
     G_UNLOCK(detections_snapshot);
-
-    /* Serialize outside the lock; only the pointer swap is guarded */
-    char *json = wanted ? cJSON_PrintUnformatted(list) : NULL;
-
-    G_LOCK(detections_snapshot);
-    char *old = detections_snapshot;
-    detections_snapshot = json;
-    detections_snapshot_time = json ? now : 0;
-    G_UNLOCK(detections_snapshot);
-    if (old)
-        cJSON_free(old);
+    cJSON_Delete(old);
+    if (!wanted)
+        cJSON_Delete(list);
 }
 
 void Detections_Data(cJSON *list) {
@@ -1227,12 +1224,10 @@ void Detections_Data(cJSON *list) {
     }
     lasty_detections_was_empty = cJSON_GetArraySize(list) == 0;
 
-    Detections_Snapshot_Update(list);
-
     if (publishOccupancy)
         ProcessOccupancy(list);
 
-    cJSON_Delete(list);
+    Detections_Snapshot_Keep(list);   /* takes list; nothing may use it after this */
 }
 
 void Event_Callback(cJSON *event, void* userdata) {
@@ -1553,10 +1548,12 @@ static void HTTP_ObjectDetections(const ACAP_HTTP_Response response, const ACAP_
         gint64 now = g_get_monotonic_time();
         char *json = NULL;
         gint64 taken = 0;
+        /* Printed under the lock: the main loop frees the list when it hands
+         * over the next one. That waits at most one print, a few times a second. */
         G_LOCK(detections_snapshot);
         detections_snapshot_polled = now;
         if (detections_snapshot) {
-            json = strdup(detections_snapshot);
+            json = cJSON_PrintUnformatted(detections_snapshot);
             taken = detections_snapshot_time;
         }
         G_UNLOCK(detections_snapshot);
@@ -1565,7 +1562,7 @@ static void HTTP_ObjectDetections(const ACAP_HTTP_Response response, const ACAP_
         gint64 age = json ? (now - taken) / 1000 : -1;
         char *body = g_strdup_printf("{\"age\":%" G_GINT64_FORMAT ",\"list\":%s}",
                                      age, json ? json : "[]");
-        free(json);
+        cJSON_free(json);
         ACAP_HTTP_Header_JSON(response);
         ACAP_HTTP_Respond_Data(response, strlen(body), body);
         g_free(body);
@@ -1707,10 +1704,10 @@ int main(void) {
     LOG("------ Starting ACAP Service ------\n");
 
     /* Own the default main context from the start, before ACAP_Init starts
-     * the FastCGI thread. g_main_context_invoke() from that thread then always
-     * queues onto the main loop, also during startup (see ObjectDetection_Config),
-     * while calls from this thread still run at once. g_main_loop_run() nests
-     * on this ownership. */
+     * the FastCGI thread. g_main_context_invoke() from any other thread (FastCGI,
+     * the VOD subscriber) then always queues onto the main loop, also during
+     * startup (see od_queue_callbacks in ObjectDetection.c), while calls from
+     * this thread still run at once. g_main_loop_run() nests on this ownership. */
     g_main_context_acquire(NULL);
 
     cJSON* settings = ACAP_Init(APP_PACKAGE, Settings_Updated_Callback);

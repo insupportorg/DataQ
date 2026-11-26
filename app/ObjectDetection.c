@@ -325,18 +325,12 @@ static void rotate_bbox(int x, int y, int w, int h, int *rx, int *ry, int *rw, i
     }
 }
 
-/* ObjectDetection_Reset() runs the detections and tracker callbacks, and
- * main.c (Detections_Data, Tracker_Data) relies on those running only on
- * the main loop. A scene POST calls ObjectDetection_Config on the FastCGI
- * thread, so the reset is queued onto the main loop from there. main()
- * owns the default context from its first line, so calls from the main
- * thread (startup settings load) run at once, and calls from the FastCGI
- * thread are queued even before the loop runs.                            */
-static gboolean od_reset_invoke(gpointer user_data) {
-    (void)user_data;
-    ObjectDetection_Reset();
-    return G_SOURCE_REMOVE;
-}
+/* A scene change resets the tracker cache in the same detection_mutex section
+ * that swaps the config, so no frame is processed with the new config against
+ * trackers from the old one. The reset's callbacks are queued for the main loop
+ * (see od_queue_callbacks), as a scene POST runs on the FastCGI thread.       */
+static void od_reset_locked(void);
+static void od_flush_callbacks(void);
 
 void ObjectDetection_Config(cJSON* data) {
     g_mutex_lock(&detection_mutex);
@@ -443,9 +437,10 @@ void ObjectDetection_Config(cJSON* data) {
 		config_significan_line = cJSON_GetObjectItem(significantMovement, "line") ? cJSON_GetObjectItem(significantMovement, "line")->valueint : 400;
 	}
 */	
+    od_reset_locked();
     LOG_TRACE("%s: Exit\n", __func__);
     g_mutex_unlock(&detection_mutex);
-    g_main_context_invoke(NULL, od_reset_invoke, NULL);
+    od_flush_callbacks();
 }
 
 
@@ -453,6 +448,75 @@ typedef struct {
     cJSON *payload;
     int timer;
 } tracker_callback_data_t;
+
+/* The detections and tracker callbacks into main.c run only on the main loop,
+ * in the order the cache produced them. A producer queues them while it holds
+ * detection_mutex (od_queue_callbacks) and calls od_flush_callbacks() once it
+ * has let go of the mutex. On the main thread that dispatches at once; from any
+ * other thread (the VOD subscriber callback, a scene POST on the FastCGI thread)
+ * the dispatch is queued onto the main loop. main() owns the default main
+ * context from its first line, so this holds from startup on.                */
+typedef struct {
+    cJSON *detections;   /* NULL when there is no detections callback to make */
+    GList *trackers;     /* tracker_callback_data_t*, in dispatch order */
+} od_callback_batch_t;
+
+static GQueue od_callback_queue = G_QUEUE_INIT;   /* guarded by detection_mutex */
+
+/* Call with detection_mutex held. Takes ownership of detections and trackers. */
+static void od_queue_callbacks(cJSON *detections, GList *trackers) {
+    if (!detections && !trackers)
+        return;
+    od_callback_batch_t *batch = malloc(sizeof(od_callback_batch_t));
+    if (!batch) {
+        LOG_WARN("%s: Memory allocation failed\n", __func__);
+        cJSON_Delete(detections);
+        for (GList *l = trackers; l != NULL; l = l->next) {
+            tracker_callback_data_t *cb_data = (tracker_callback_data_t*)l->data;
+            cJSON_Delete(cb_data->payload);
+            free(cb_data);
+        }
+        g_list_free(trackers);
+        return;
+    }
+    batch->detections = detections;
+    batch->trackers = trackers;
+    g_queue_push_tail(&od_callback_queue, batch);
+}
+
+static gboolean od_dispatch_callbacks(gpointer user_data) {
+    (void)user_data;
+    for (;;) {
+        g_mutex_lock(&detection_mutex);
+        od_callback_batch_t *batch = (od_callback_batch_t*)g_queue_pop_head(&od_callback_queue);
+        g_mutex_unlock(&detection_mutex);
+        if (!batch)
+            break;
+        // Subscribers own the payloads they are given; drop those nobody takes
+        if (batch->detections) {
+            if (detectionsCallback)
+                detectionsCallback(batch->detections);
+            else
+                cJSON_Delete(batch->detections);
+        }
+        for (GList *l = batch->trackers; l != NULL; l = l->next) {
+            tracker_callback_data_t *cb_data = (tracker_callback_data_t*)l->data;
+            if (trackerCallback && cb_data->payload)
+                trackerCallback(cb_data->payload, cb_data->timer);
+            else
+                cJSON_Delete(cb_data->payload);
+            free(cb_data);
+        }
+        g_list_free(batch->trackers);
+        free(batch);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/* Call without detection_mutex held */
+static void od_flush_callbacks(void) {
+    g_main_context_invoke(NULL, od_dispatch_callbacks, NULL);
+}
 
 static cJSON* build_tracker_json(detection_cache_entry_t *entry, int timer, bool *should_publish) {
     *should_publish = false;
@@ -1045,26 +1109,14 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
     }
     g_list_free(remove_list);
 
+    od_queue_callbacks(detections_payload, pending_tracker_callbacks);
     g_mutex_unlock(&detection_mutex);
-
-    // Now call callbacks WITHOUT holding the mutex
-    if (detectionsCallback && detections_payload) {
-        detectionsCallback(detections_payload);
-    }
-
-    for (GList *l = pending_tracker_callbacks; l != NULL; l = l->next) {
-        tracker_callback_data_t *cb_data = (tracker_callback_data_t*)l->data;
-        if (trackerCallback && cb_data->payload) {
-            trackerCallback(cb_data->payload, cb_data->timer);
-        }
-        free(cb_data);
-    }
-    g_list_free(pending_tracker_callbacks);
+    od_flush_callbacks();
 }
 
-void ObjectDetection_Reset() {
-    g_mutex_lock(&detection_mutex);
-
+/* Finalizes every tracked object and starts an empty cache. Call with
+ * detection_mutex held; the callbacks are queued (od_queue_callbacks). */
+static void od_reset_locked(void) {
     GList *pending_tracker_callbacks = NULL;
     cJSON *detections_payload = NULL;
 
@@ -1120,21 +1172,14 @@ void ObjectDetection_Reset() {
     // Create a new empty cache
     detectionCache = g_hash_table_new_full(g_str_hash, g_str_equal, free, free_detection_cache_entry);
 
+    od_queue_callbacks(detections_payload, pending_tracker_callbacks);
+}
+
+void ObjectDetection_Reset() {
+    g_mutex_lock(&detection_mutex);
+    od_reset_locked();
     g_mutex_unlock(&detection_mutex);
-
-    // Now call callbacks WITHOUT holding the mutex
-    if (detectionsCallback && detections_payload) {
-        detectionsCallback(detections_payload);
-    }
-
-    for (GList *l = pending_tracker_callbacks; l != NULL; l = l->next) {
-        tracker_callback_data_t *cb_data = (tracker_callback_data_t*)l->data;
-        if (trackerCallback && cb_data->payload) {
-            trackerCallback(cb_data->payload, cb_data->timer);
-        }
-        free(cb_data);
-    }
-    g_list_free(pending_tracker_callbacks);
+    od_flush_callbacks();
 }
 
 gboolean update_trackers(gpointer user_data) {
@@ -1188,17 +1233,9 @@ gboolean update_trackers(gpointer user_data) {
             }
         }
     }
+    od_queue_callbacks(NULL, pending_callbacks);
     g_mutex_unlock(&detection_mutex);
-
-    // Call callbacks WITHOUT holding the mutex
-    for (GList *l = pending_callbacks; l != NULL; l = l->next) {
-        tracker_callback_data_t *cb_data = (tracker_callback_data_t*)l->data;
-        if (trackerCallback && cb_data->payload) {
-            trackerCallback(cb_data->payload, cb_data->timer);
-        }
-        free(cb_data);
-    }
-    g_list_free(pending_callbacks);
+    od_flush_callbacks();
 
     return TRUE;
 }
