@@ -328,8 +328,10 @@ static void rotate_bbox(int x, int y, int w, int h, int *rx, int *ry, int *rw, i
 /* ObjectDetection_Reset() runs the detections and tracker callbacks, and
  * main.c (Detections_Data, Tracker_Data) relies on those running only on
  * the main loop. A scene POST calls ObjectDetection_Config on the FastCGI
- * thread, so the reset is queued onto the main loop from there. At startup,
- * before the loop runs, g_main_context_invoke runs it at once.            */
+ * thread, so the reset is queued onto the main loop from there. main()
+ * owns the default context from its first line, so calls from the main
+ * thread (startup settings load) run at once, and calls from the FastCGI
+ * thread are queued even before the loop runs.                            */
 static gboolean od_reset_invoke(gpointer user_data) {
     (void)user_data;
     ObjectDetection_Reset();

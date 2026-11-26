@@ -203,6 +203,8 @@ $(document).ready(function () {
                  * overlay never waits on MQTT detections the camera is not publishing */
                 const enabled = this.checked;
                 const publish = Object.assign({}, app.settings.publish, { detections: enabled });
+                /* One POST at a time, so an older response cannot undo a newer toggle */
+                toggle.disabled = true;
                 $.ajax({ type: 'POST', url: 'settings', contentType: 'application/json',
                     data: JSON.stringify({ publish: publish }),
                     success: () => {
@@ -214,7 +216,8 @@ $(document).ready(function () {
                         toggle.checked = app.settings.publish.detections;
                         setPublishToolsVisible(app.settings.publish.detections);
                         showToast('Settings update failed', 'danger');
-                    }
+                    },
+                    complete: () => { toggle.disabled = false; }
                 });
                 setPublishToolsVisible(enabled);
             });
@@ -245,10 +248,12 @@ $(document).ready(function () {
             );
 
             /* Overlay comes from MQTT over WebSocket when possible, else HTTP polling */
+            deviceOnBroker = !!app.status.mqtt.connected;
             updateOverlaySource();
-            if (app.status.mqtt.connected) {
+            if (deviceOnBroker) {
                 ConnectWebSocketClient();
             } else {
+                startDeviceCheck();   /* starts the WebSocket once the camera is on a broker */
                 setTimeout(() => {
                     showToast('DataQ is not connected to a broker. Showing detections via HTTP polling', 'warning');
                 }, 100);
@@ -604,6 +609,8 @@ function pollDetections() {
  * the camera's own MQTT state and poll while it is off the broker.       */
 let deviceCheckTimer = null;
 let deviceCheckBusy  = false;
+let wsStarted        = false;     /* ConnectWebSocketClient has run */
+let wsStarting       = false;     /* re-reading broker settings before the first connect */
 
 function startDeviceCheck() {
     if (deviceCheckTimer) return;
@@ -620,7 +627,12 @@ function checkDevice() {
     deviceCheckBusy = true;
     $.ajax({ type: 'GET', url: 'status', dataType: 'json', cache: false, timeout: 2000,
         success: function (status) {
-            if (!deviceCheckTimer) return;   /* WebSocket went away meanwhile */
+            if (!deviceCheckTimer) return;   /* checks were stopped meanwhile */
+            if (!wsStarted) {
+                /* The camera was off the broker at page load */
+                if (status && status.mqtt && status.mqtt.connected === true) startWebSocket();
+                return;
+            }
             var on = !(status && status.mqtt && status.mqtt.connected === false);
             if (on !== deviceOnBroker) {
                 deviceOnBroker = on;
@@ -631,8 +643,28 @@ function checkDevice() {
     });
 }
 
+/* The camera reached a broker after page load, so app.mqtt may predate its
+ * broker settings: read them again before the first connect. */
+function startWebSocket() {
+    if (wsStarting || wsStarted) return;
+    wsStarting = true;
+    $.ajax({ type: 'GET', url: 'app', dataType: 'json', cache: false, timeout: 5000,
+        success: function (data) {
+            if (wsStarted) return;
+            if (data && data.mqtt) app.mqtt = data.mqtt;
+            if (data && data.settings) ['tls', 'WS_Port', 'WSS_Port'].forEach(function (k) {
+                if (k in data.settings) app.settings[k] = data.settings[k];
+            });
+            deviceOnBroker = true;
+            ConnectWebSocketClient();
+        },
+        complete: function () { wsStarting = false; }   /* on error, the next check retries */
+    });
+}
+
 /* ── MQTT ────────────────────────────────────────────────────────── */
 function ConnectWebSocketClient() {
+    wsStarted = true;
     if (!polling) updateConnectionStatus('connecting');
     var cid  = 'WS-Det-' + app.device.serial + '-' + Math.floor(Math.random() * 10000);
     if (MQTT_Client) delete MQTT_Client;
@@ -665,6 +697,7 @@ function onConnect() {
     MQTT_Client.subscribe(app.mqtt.preTopic + '/detections/' + app.device.serial);
     wsConnected = true;
     wsConnectedAt = Date.now();
+    wsFailureShown = false;   /* a later failure is news again */
     startDeviceCheck();
     updateOverlaySource();
 }

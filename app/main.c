@@ -1706,6 +1706,13 @@ int main(void) {
     openlog(APP_PACKAGE, LOG_PID | LOG_CONS, LOG_USER);
     LOG("------ Starting ACAP Service ------\n");
 
+    /* Own the default main context from the start, before ACAP_Init starts
+     * the FastCGI thread. g_main_context_invoke() from that thread then always
+     * queues onto the main loop, also during startup (see ObjectDetection_Config),
+     * while calls from this thread still run at once. g_main_loop_run() nests
+     * on this ownership. */
+    g_main_context_acquire(NULL);
+
     cJSON* settings = ACAP_Init(APP_PACKAGE, Settings_Updated_Callback);
     HandleVersionUpdateConfigurations(settings);
 
@@ -1767,6 +1774,7 @@ int main(void) {
     Main_MQTT_Status(MQTT_DISCONNECTING);
     MQTT_Cleanup();
     ACAP_Cleanup();
+    g_main_context_release(NULL);
     closelog();
     return 0;
 }
