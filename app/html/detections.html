@@ -199,13 +199,24 @@ $(document).ready(function () {
             toggle.checked = app.settings.publish.detections;
             setPublishToolsVisible(app.settings.publish.detections);
             toggle.addEventListener('change', function () {
-                app.settings.publish.detections = this.checked;
+                /* app.settings only changes once the camera has the new value, so the
+                 * overlay never waits on MQTT detections the camera is not publishing */
+                const enabled = this.checked;
+                const publish = Object.assign({}, app.settings.publish, { detections: enabled });
                 $.ajax({ type: 'POST', url: 'settings', contentType: 'application/json',
-                    data: JSON.stringify({ publish: app.settings.publish }),
-                    success: () => showToast('Settings updated', 'info'),
-                    error:   () => showToast('Settings update failed', 'danger')
+                    data: JSON.stringify({ publish: publish }),
+                    success: () => {
+                        app.settings.publish.detections = enabled;
+                        updateOverlaySource();
+                        showToast('Settings updated', 'info');
+                    },
+                    error: () => {
+                        toggle.checked = app.settings.publish.detections;
+                        setPublishToolsVisible(app.settings.publish.detections);
+                        showToast('Settings update failed', 'danger');
+                    }
                 });
-                setPublishToolsVisible(this.checked);
+                setPublishToolsVisible(enabled);
             });
 
             $('#scene-confidence').val(app.settings.scene.confidence);
@@ -233,12 +244,13 @@ $(document).ready(function () {
                 ? app.status.detections.labels : []
             );
 
+            /* Overlay comes from MQTT over WebSocket when possible, else HTTP polling */
+            updateOverlaySource();
             if (app.status.mqtt.connected) {
                 ConnectWebSocketClient();
             } else {
                 setTimeout(() => {
-                    updateConnectionStatus('disconnected');
-                    showToast('DataQ is not connected to a broker. Go to MQTT Settings', 'warning');
+                    showToast('DataQ is not connected to a broker. Showing detections via HTTP polling', 'warning');
                 }, 100);
             }
         },
@@ -494,15 +506,134 @@ function drawDetections(ctx) {
 }
 
 function onMessageArrived(message) {
+    if (!wsActive()) return;   /* polling owns the overlay */
     var payload = JSON.parse(message.payloadString);
     if (!payload) return;
     latestDetections = payload.list || [];
     if (polyEditor) polyEditor.redraw(drawDetections);
 }
 
+/* ── Overlay source: WebSocket, or HTTP polling as fallback ─────────
+ * The WebSocket only carries detections when the browser reached the
+ * broker, the camera is on the broker AND publish.detections is on.
+ * Otherwise poll the camera.                                          */
+const POLL_INTERVAL_MS  = 250;
+const POLL_MAX_AGE_MS   = 2000;   /* older snapshots are treated as empty */
+const DEVICE_CHECK_MS   = 5000;   /* how often the camera's own broker state is read */
+let wsConnected      = false;
+let deviceOnBroker   = true;      /* camera's MQTT state, from the status endpoint */
+let overlaySource    = null;      /* 'ws' | 'poll' */
+let polling          = false;
+let pollGen          = 0;         /* bumped on start/stop; older responses are ignored */
+let pollTimer        = null;
+let pollFailures     = 0;
+let pollSucceeded    = false;
+
+function wsActive() {
+    return wsConnected && deviceOnBroker && app && app.settings.publish.detections;
+}
+
+function updateOverlaySource() {
+    var source = wsActive() ? 'ws' : 'poll';
+    if (source !== overlaySource) {
+        /* The new source may never send the empty list that clears the old
+         * source's boxes (the camera publishes an empty list only once). */
+        overlaySource = source;
+        latestDetections = [];
+        if (polyEditor) polyEditor.redraw(drawDetections);
+    }
+    if (source === 'ws') {
+        stopPolling();
+        updateConnectionStatus('connected');
+    } else {
+        startPolling();
+    }
+}
+
+function startPolling() {
+    if (polling) return;
+    polling = true;
+    pollGen++;
+    pollFailures = 0;
+    pollSucceeded = false;
+    updateConnectionStatus('connecting');
+    pollDetections();
+}
+
+function stopPolling() {
+    polling = false;
+    pollGen++;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+}
+
+function schedulePoll() {
+    if (polling) pollTimer = setTimeout(pollDetections, POLL_INTERVAL_MS);
+}
+
+function pollDetections() {
+    pollTimer = null;
+    if (!polling) return;
+    if (document.hidden) { schedulePoll(); return; }   /* no load while tab is hidden */
+    var gen = pollGen;   /* a request from before a stop/start must not arm a second loop */
+    $.ajax({ type: 'GET', url: 'objectdetections?list=1', dataType: 'json', cache: false, timeout: 2000,
+        success: function (data) {
+            if (gen !== pollGen) return;
+            if (pollFailures || !pollSucceeded) updateConnectionStatus('polling');
+            pollFailures = 0;
+            pollSucceeded = true;
+            var fresh = data && data.age >= 0 && data.age <= POLL_MAX_AGE_MS;
+            latestDetections = fresh && Array.isArray(data.list) ? data.list : [];
+            if (polyEditor) polyEditor.redraw(drawDetections);
+        },
+        error: function () {
+            if (gen !== pollGen) return;
+            if (++pollFailures === 3) {
+                updateConnectionStatus('disconnected');
+                latestDetections = [];
+                if (polyEditor) polyEditor.redraw(drawDetections);
+            }
+        },
+        complete: function () {
+            if (gen === pollGen) schedulePoll();
+        }
+    });
+}
+
+/* The browser's WebSocket can stay up while the camera has lost the broker
+ * (network path, changed credentials). No detections arrive then, so read
+ * the camera's own MQTT state and poll while it is off the broker.       */
+let deviceCheckTimer = null;
+let deviceCheckBusy  = false;
+
+function startDeviceCheck() {
+    if (deviceCheckTimer) return;
+    deviceCheckTimer = setInterval(checkDevice, DEVICE_CHECK_MS);
+    checkDevice();
+}
+
+function stopDeviceCheck() {
+    if (deviceCheckTimer) { clearInterval(deviceCheckTimer); deviceCheckTimer = null; }
+}
+
+function checkDevice() {
+    if (deviceCheckBusy || document.hidden) return;
+    deviceCheckBusy = true;
+    $.ajax({ type: 'GET', url: 'status', dataType: 'json', cache: false, timeout: 2000,
+        success: function (status) {
+            if (!deviceCheckTimer) return;   /* WebSocket went away meanwhile */
+            var on = !(status && status.mqtt && status.mqtt.connected === false);
+            if (on !== deviceOnBroker) {
+                deviceOnBroker = on;
+                updateOverlaySource();
+            }
+        },
+        complete: function () { deviceCheckBusy = false; }
+    });
+}
+
 /* ── MQTT ────────────────────────────────────────────────────────── */
 function ConnectWebSocketClient() {
-    updateConnectionStatus('connecting');
+    if (!polling) updateConnectionStatus('connecting');
     var cid  = 'WS-Det-' + app.device.serial + '-' + Math.floor(Math.random() * 10000);
     if (MQTT_Client) delete MQTT_Client;
     var tls  = (location.protocol === 'https:') || app.settings.tls;
@@ -515,18 +646,46 @@ function ConnectWebSocketClient() {
     if (app.mqtt.password && app.mqtt.password.length) opts.password = app.mqtt.password;
     MQTT_Client.connect(opts);
 }
+/* Reconnect with exponential backoff, so a permanent failure (bad credentials,
+ * WebSocket port off) does not hit the broker every few seconds all night. */
+const WS_RETRY_MIN_MS = 5000;
+const WS_RETRY_MAX_MS = 10 * 60000;
+const WS_STABLE_MS    = 60000;   /* a connection that lasted this long resets the backoff */
+let wsRetryMs      = WS_RETRY_MIN_MS;
+let wsRetryTimer   = null;
+let wsConnectedAt  = 0;
+let wsFailureShown = false;
+
+function scheduleWsReconnect() {
+    if (wsRetryTimer) return;
+    wsRetryTimer = setTimeout(function () { wsRetryTimer = null; ConnectWebSocketClient(); }, wsRetryMs);
+    wsRetryMs = Math.min(wsRetryMs * 2, WS_RETRY_MAX_MS);
+}
 function onConnect() {
-    updateConnectionStatus('connected');
     MQTT_Client.subscribe(app.mqtt.preTopic + '/detections/' + app.device.serial);
+    wsConnected = true;
+    wsConnectedAt = Date.now();
+    startDeviceCheck();
+    updateOverlaySource();
 }
 function onFailure(msg) {
-    updateConnectionStatus('disconnected');
-    showToast(msg.errorMessage + ' — Check WebSocket in MQTT Settings', 'warning');
+    wsConnected = false;
+    stopDeviceCheck();
+    updateOverlaySource();
+    if (!wsFailureShown) {
+        wsFailureShown = true;
+        showToast(msg.errorMessage + ' — Check WebSocket in MQTT Settings. Using HTTP polling', 'warning');
+    }
+    scheduleWsReconnect();
 }
 function onConnectionLost(resp) {
+    if (wsConnectedAt && Date.now() - wsConnectedAt >= WS_STABLE_MS) wsRetryMs = WS_RETRY_MIN_MS;
+    wsConnectedAt = 0;
+    wsConnected = false;
+    stopDeviceCheck();
+    updateOverlaySource();
     if (resp.errorCode !== 0) {
-        updateConnectionStatus('disconnected');
-        setTimeout(ConnectWebSocketClient, 5000);
+        scheduleWsReconnect();
     }
 }
 function updateConnectionStatus(status) {
@@ -535,6 +694,7 @@ function updateConnectionStatus(status) {
     el.className = 'connection-status';
     switch (status) {
         case 'connected':    msg.textContent = 'Connected'; break;
+        case 'polling':      msg.textContent = 'Connected (HTTP polling)'; break;
         case 'disconnected': el.classList.add('status-disconnected'); msg.textContent = 'Disconnected'; break;
         default:             el.classList.add('status-connecting');   msg.textContent = status.charAt(0).toUpperCase() + status.slice(1);
     }

@@ -1181,6 +1181,39 @@ static void ProcessOccupancy(cJSON* list) {
 
 int lasty_detections_was_empty = 0;
 
+/*
+ * Latest detection list for the web UI overlay, served by
+ * GET objectdetections?list=1 when the browser has no MQTT WebSocket.
+ * Written by Detections_Data on the main loop (the scene-change reset is
+ * queued there too, see ObjectDetection_Config), read on the FastCGI
+ * thread, so all access goes through the lock. The list is only serialized while
+ * a client has polled within DETECTIONS_SNAPSHOT_IDLE_US.
+ */
+#define DETECTIONS_SNAPSHOT_IDLE_US (5 * G_USEC_PER_SEC)
+G_LOCK_DEFINE_STATIC(detections_snapshot);
+static char  *detections_snapshot = NULL;      /* JSON array, owned */
+static gint64 detections_snapshot_time = 0;    /* monotonic us */
+static gint64 detections_snapshot_polled = 0;  /* monotonic us of last poll */
+
+static void Detections_Snapshot_Update(cJSON *list) {
+    gint64 now = g_get_monotonic_time();
+    G_LOCK(detections_snapshot);
+    gboolean wanted = detections_snapshot_polled &&
+                      (now - detections_snapshot_polled) < DETECTIONS_SNAPSHOT_IDLE_US;
+    G_UNLOCK(detections_snapshot);
+
+    /* Serialize outside the lock; only the pointer swap is guarded */
+    char *json = wanted ? cJSON_PrintUnformatted(list) : NULL;
+
+    G_LOCK(detections_snapshot);
+    char *old = detections_snapshot;
+    detections_snapshot = json;
+    detections_snapshot_time = json ? now : 0;
+    G_UNLOCK(detections_snapshot);
+    if (old)
+        cJSON_free(old);
+}
+
 void Detections_Data(cJSON *list) {
     char topic[128];
     if (publishDetections) {
@@ -1193,6 +1226,8 @@ void Detections_Data(cJSON *list) {
         }
     }
     lasty_detections_was_empty = cJSON_GetArraySize(list) == 0;
+
+    Detections_Snapshot_Update(list);
 
     if (publishOccupancy)
         ProcessOccupancy(list);
@@ -1508,6 +1543,32 @@ static void HTTP_ObjectDetections(const ACAP_HTTP_Response response, const ACAP_
 
     if (strcmp(method, "GET") != 0) {
         ACAP_HTTP_Respond_Error(response, 405, "Method Not Allowed - Use GET");
+        return;
+    }
+
+    /* GET objectdetections?list=1 -> latest detection list for the UI overlay */
+    char *list_param = ACAP_HTTP_Request_Param(request, "list");
+    if (list_param) {
+        free(list_param);
+        gint64 now = g_get_monotonic_time();
+        char *json = NULL;
+        gint64 taken = 0;
+        G_LOCK(detections_snapshot);
+        detections_snapshot_polled = now;
+        if (detections_snapshot) {
+            json = strdup(detections_snapshot);
+            taken = detections_snapshot_time;
+        }
+        G_UNLOCK(detections_snapshot);
+
+        /* age: ms since the list was captured; -1 = nothing captured yet */
+        gint64 age = json ? (now - taken) / 1000 : -1;
+        char *body = g_strdup_printf("{\"age\":%" G_GINT64_FORMAT ",\"list\":%s}",
+                                     age, json ? json : "[]");
+        free(json);
+        ACAP_HTTP_Header_JSON(response);
+        ACAP_HTTP_Respond_Data(response, strlen(body), body);
+        g_free(body);
         return;
     }
 
