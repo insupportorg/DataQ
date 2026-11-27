@@ -304,7 +304,7 @@ For VMS (Video Management Systems), a stateful event "anomaly" will be fired and
   Bind WS port 1884 in the AEDES settings
 
 ### Requirements
-- WebSocket support for data visualization in the user interface
+- WebSocket support for data visualization in the user interface. Without it, the Detections, Trackers and Paths pages poll the camera over HTTP instead.
 
 
 > **Note**: This ACAP deprecates and replaces SIMQTT, ObjectTracker, ObjectPath and Occupancy  

@@ -11,6 +11,7 @@
     <script src="js/media-stream-player.min.js"></script>
     <script src="js/paho-mqtt-min.js"></script>
     <script src="js/areaselect.js"></script>
+    <script src="js/livefeed.js"></script>
     <style>
         #detections-table tr {
             cursor: pointer;
@@ -119,11 +120,14 @@
     </div>
 </div>
 <script>
-let MQTT_Client = 0;
 var app = null;
 var width = 800;
 var height = 450;
 var paths = [];
+var pathSeq = -1;   /* the newest path seq polled from the camera; -1: none yet */
+var pathBoot = 0;   /* the app run pathSeq is from */
+const MAX_PATHS = 10;   /* as many as the camera keeps (RECENT_PATHS_MAX), so a source switch drops none */
+var feed = null;
 let stitchArea = {x1:250, y1:250, x2:750, y2:750};
 let areaSelector = null;
 
@@ -148,55 +152,44 @@ $(document).ready(function() {
             const aspectRatio = app.device.aspect || '16:9';
             const [aspectWidth, aspectHeight] = aspectRatio.split(':').map(Number);
             const paddingPercentage = (aspectHeight / aspectWidth) * 100;
-
-            const toggle = document.getElementById('pageToggle');
             const content = document.getElementById('locationContent');
-
-            toggle.checked = app.settings.publish.path;
-            content.classList.toggle('hidden', !app.settings.publish.path);
-
-            toggle.addEventListener('change', async function() {
-                try {
-                    app.settings.publish.path = this.checked;
-                    var payload = {
-                        publish: app.settings.publish
-                    }
-                    $.ajax({
-                        type: "POST",
-                        url: 'settings',
-                        contentType: 'application/json',
-                        data: JSON.stringify(payload),
-                        error: function(xhr, status, error) {
-                            showToast("Settings update failed", 'danger');
-                        }
-                    });
-                    content.classList.toggle('hidden', !this.checked);
-                } catch (error) {
-                    console.error('Failed to update setting:', error);
-                    this.checked = !this.checked;
-                    alert('Failed to update location settings');
-                }
-            });
 
             loadStitchSettings(app.settings.stitch);
 
-            if( app.status.mqtt.connected ) {
-                ConnectWebSocketClient();
-            } else {
-                setTimeout(() => {
-                    updateConnectionStatus('disconnected');
-                    showToast("DataQ is not connected to a broker.  Please go to MQTT Settings", "warning");
-                }, 100);
-            }
-
             $('.video-panel').css('padding-top', `${paddingPercentage}%`);
             PlayVideo(aspectRatio, app.settings.scene.rotation );
-            paths = app.status.detections.paths;
+            paths = (app.status.detections && app.status.detections.paths) || [];
             DrawPaths();
+
+            /* New paths come from MQTT over WebSocket when possible, else HTTP polling */
+            feed = LiveFeed(app, {
+                publish: 'path', topic: 'path', what: 'paths',
+                clientId: 'WS-' + app.manifest.acapPackageConf.setup.appName + '-',
+                toggle: document.getElementById('pageToggle'),
+                setVisible: function(on) { content.classList.toggle('hidden', !on); },
+                pollUrl: pathsUrl,
+                pollMs: 1000,
+                onPoll: function(data) {
+                    if (!data || !Array.isArray(data.list)) return;
+                    pathSeq = data.seq;
+                    pathBoot = data.boot;
+                    addPaths(data.list, data.all);
+                },
+                onMessage: function(path) { addPaths([path], false); },
+                /* Paths are history, so a new source adds to them. Polling
+                 * starts from every path the camera kept; the WebSocket from
+                 * the paths published since the last poll. */
+                onSource: function(source) {
+                    if (source === 'poll') pathSeq = -1;
+                    if (source === 'ws') catchUpPaths();
+                }
+            });
+            feed.start();
         },
         error: function(response) {
             showToast("The application is not running",'danger');
-            updateConnectionStatus("Disconnected");
+            $('#connectionStatus').attr('class', 'connection-status status-disconnected');
+            $('#statusMessage').text('Disconnected');
         }
     });
 });
@@ -219,75 +212,6 @@ $('#copyButton').click(function() {
         showToast('Failed to copy text', 'danger');
     });
 });
-
-function ConnectWebSocketClient() {
-    updateConnectionStatus('connecting');
-    const clientID = "WS-" + app.manifest.acapPackageConf.setup.appName + "-" + app.device.serial + "-" + Math.floor(Math.random() * 10000);
-    if(MQTT_Client)
-        delete MQTT_Client;
-
-    var tls = app.settings.tls;
-    if( location.protocol === 'https:')
-        tls = true;
-    var port = tls?app.settings.WSS_Port:app.settings.WS_Port;
-
-    MQTT_Client = new Paho.MQTT.Client(app.mqtt.address, port, clientID);
-    MQTT_Client.onConnectionLost = onConnectionLost;
-    MQTT_Client.onMessageArrived = onMessageArrived;
-    var connectionOptions = {
-        useSSL: tls,
-        timeout: 3,
-        onSuccess: onConnect,
-        onFailure: onFailure
-    };
-    if(app.mqtt.user && app.mqtt.user.length)
-        connectionOptions.userName = app.mqtt.user;
-    if(app.mqtt.password && app.mqtt.password.length)
-        connectionOptions.password = app.mqtt.password;
-    MQTT_Client.connect(connectionOptions);
-}
-
-function updateConnectionStatus(status) {
-    const el = document.getElementById('connectionStatus');
-    const msg = document.getElementById('statusMessage');
-    el.className = 'connection-status';
-    switch (status) {
-        case 'connected':
-            msg.textContent = 'Connected';
-            break;
-        case 'disconnected':
-            el.classList.add('status-disconnected');
-            msg.textContent = 'Disconnected';
-            break;
-        case 'connecting':
-        case 'reconnecting':
-            el.classList.add('status-connecting');
-            msg.textContent = status.charAt(0).toUpperCase() + status.slice(1);
-            break;
-    }
-}
-
-function onConnect() {
-    updateConnectionStatus('connected');
-    var topic = app.mqtt.preTopic + "/path/" + app.device.serial;
-    MQTT_Client.subscribe(topic);
-}
-
-function onFailure(message) {
-    updateConnectionStatus('disconnected');
-    showToast( message.errorMessage + "Check WebSocket connection in MQTT Settings","warning");
-}
-
-function onConnectionLost(responseObject) {
-    if (responseObject.errorCode !== 0) {
-        showToast(responseObject.errorMessage, "warning");
-        updateConnectionStatus('disconnected');
-        setTimeout(() => {
-            console.log("Attempting to reconnect...");
-            ConnectWebSocketClient();
-        }, 5000);
-    }
-}
 
 function DrawPaths() {
     var ctx = document.getElementById('detection-canvas').getContext("2d");
@@ -340,10 +264,41 @@ function DrawPaths() {
     });
 }
 
-function onMessageArrived(message) {
-    var path = JSON.parse(message.payloadString);
-    paths.push(path);
-    while( paths.length > 12 )
+function pathsUrl() {
+    return 'objectdetections?paths=' + pathSeq + '&boot=' + pathBoot;
+}
+
+/* The WebSocket only carries paths published after it took over: fetch the
+ * ones since the last poll (or all kept, when never polled). Some of them may
+ * come over the WebSocket too; addPaths skips those. */
+function catchUpPaths() {
+    $.ajax({ type: 'GET', url: pathsUrl(), dataType: 'json', cache: false, timeout: 5000,
+        success: function(data) {
+            if (!data || !Array.isArray(data.list) || feed.source() !== 'ws') return;
+            addPaths(data.list, false);
+        }
+    });
+}
+
+/* A path is its tracking id and birth time */
+function pathKey(path) {
+    return path.id + '@' + path.timestamp;
+}
+
+/* replace: the list is every path the camera kept, not only new ones.
+ * Otherwise paths already shown are skipped. */
+function addPaths(list, replace) {
+    var shown = new Set(replace ? [] : paths.map(pathKey));
+    var added = list.filter(function(path) {
+        var key = pathKey(path);
+        if (shown.has(key)) return false;
+        shown.add(key);
+        return true;
+    });
+    if (!replace && !added.length)
+        return;
+    paths = (replace ? [] : paths).concat(added);
+    while( paths.length > MAX_PATHS )
         paths.shift();
     DrawPaths();
 }

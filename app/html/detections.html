@@ -12,6 +12,7 @@
     <script src="js/paho-mqtt-min.js"></script>
     <script src="js/labelselector.js"></script>
     <script src="js/polygon-editor.js"></script>
+    <script src="js/livefeed.js"></script>
     <style>
         .zone-tab-btn { border-radius: 6px 6px 0 0; font-weight: 500; }
         .zone-tab-btn.active { background: var(--accent) !important; color: #fff !important; border-color: var(--accent) !important; }
@@ -176,7 +177,6 @@
 </div>
 
 <script>
-let MQTT_Client = 0;
 let app = null;
 let aoiPolygons = [];
 let exclusions  = [];
@@ -194,40 +194,22 @@ $(document).ready(function () {
             $('.sidebar-heading').text(app.manifest.acapPackageConf.setup.friendlyName);
 
             const aspectRatio = app.device.aspect || '16:9';
-            const toggle  = document.getElementById('pageToggle');
 
-            toggle.checked = app.settings.publish.detections;
-            setPublishToolsVisible(app.settings.publish.detections);
-            toggle.addEventListener('change', function () {
-                /* app.settings only changes once the camera has the new value, so the
-                 * overlay never waits on MQTT detections the camera is not publishing */
-                const enabled = this.checked;
-                let publish = null;
-                /* One change at a time, so an older response cannot undo a newer toggle */
-                toggle.disabled = true;
-                publishChanges++;   /* device checks sent before this must not undo it */
-                setPublishToolsVisible(enabled);
-                /* The camera replaces the whole publish object, so start from its current
-                 * flags, not this page's copy: flags changed elsewhere since page load stay */
-                $.ajax({ type: 'GET', url: 'settings', dataType: 'json', cache: false, timeout: 5000 })
-                    .then(function (current) {
-                        const base = (current && current.publish) || app.settings.publish;
-                        publish = Object.assign({}, base, { detections: enabled });
-                        return $.ajax({ type: 'POST', url: 'settings', contentType: 'application/json',
-                                        data: JSON.stringify({ publish: publish }) });
-                    })
-                    .done(function () {
-                        app.settings.publish = publish;
-                        updateOverlaySource();
-                        showToast('Settings updated', 'info');
-                    })
-                    .fail(function () {
-                        toggle.checked = !!app.settings.publish.detections;
-                        setPublishToolsVisible(toggle.checked);
-                        showToast('Settings update failed', 'danger');
-                    })
-                    .always(function () { toggle.disabled = false; });
-            });
+            /* Overlay comes from MQTT over WebSocket when possible, else HTTP polling */
+            LiveFeed(app, {
+                publish: 'detections', topic: 'detections', what: 'detections', clientId: 'WS-Det-',
+                toggle: document.getElementById('pageToggle'),
+                setVisible: setPublishToolsVisible,
+                pollUrl: function () { return 'objectdetections?list=1'; },
+                pollMs: 250,
+                onPoll: function (data) {
+                    const fresh = data && data.age >= 0 && data.age <= POLL_MAX_AGE_MS;
+                    showDetections(fresh && Array.isArray(data.list) ? data.list : []);
+                },
+                onMessage:  function (payload) { showDetections(payload.list || []); },
+                onSource:   function () { showDetections([]); },
+                onPollLost: function () { showDetections([]); }
+            }).start();
 
             $('#scene-confidence').val(app.settings.scene.confidence);
             $('#scene-rotation').val(app.settings.scene.rotation);
@@ -253,19 +235,6 @@ $(document).ready(function () {
                 (app.status && app.status.detections && Array.isArray(app.status.detections.labels))
                 ? app.status.detections.labels : []
             );
-
-            /* Overlay comes from MQTT over WebSocket when possible, else HTTP polling */
-            deviceOnBroker = !!(app.status && app.status.mqtt && app.status.mqtt.connected);
-            updateOverlaySource();
-            startDeviceCheck();   /* follows the camera's broker state and settings from here on */
-            if (deviceOnBroker) {
-                ConnectWebSocketClient();
-            } else {
-                setTimeout(() => {
-                    showToast('DataQ is not connected to a broker'
-                              + (overlayVisible() ? pollingNote() : '. Go to MQTT Settings'), 'warning');
-                }, 100);
-            }
         },
         error: () => showToast('The application is not running', 'danger')
     });
@@ -500,7 +469,13 @@ function renderLabelSelector(labels, retryCount) {
 }
 
 /* ── Detection overlay ───────────────────────────────────────────── */
+const POLL_MAX_AGE_MS = 2000;   /* older polled lists are treated as empty */
 var latestDetections = [];
+
+function showDetections(list) {
+    latestDetections = list;
+    if (polyEditor) polyEditor.redraw(drawDetections);
+}
 
 function drawDetections(ctx) {
     if (!latestDetections.length) return;
@@ -516,269 +491,6 @@ function drawDetections(ctx) {
         ctx.fillText(text, d.x, d.y > 30 ? d.y - 8 : d.y + d.h + 26);
     });
     ctx.stroke();
-}
-
-function onMessageArrived(message) {
-    if (!wsActive()) return;   /* polling owns the overlay */
-    var payload = JSON.parse(message.payloadString);
-    if (!payload) return;
-    latestDetections = payload.list || [];
-    if (polyEditor) polyEditor.redraw(drawDetections);
-}
-
-/* ── Overlay source: WebSocket, or HTTP polling as fallback ─────────
- * The overlay (the video column) is only shown while publish.detections
- * is on, and nothing is fetched while it is off. With it on, the
- * WebSocket carries detections when the browser reached the broker and
- * the camera is on the broker; otherwise poll the camera.             */
-const POLL_INTERVAL_MS  = 250;
-const POLL_MAX_AGE_MS   = 2000;   /* older snapshots are treated as empty */
-const DEVICE_CHECK_MS   = 5000;   /* how often the camera's broker state and settings are read */
-let wsConnected      = false;
-let deviceOnBroker   = true;      /* camera's MQTT state, from the status endpoint */
-let overlaySource    = null;      /* 'ws' | 'poll' | 'off' */
-let polling          = false;
-let pollGen          = 0;         /* bumped on start/stop; older responses are ignored */
-let pollTimer        = null;
-let pollFailures     = 0;
-let pollSucceeded    = false;
-
-function overlayVisible() {
-    return !!(app && app.settings.publish.detections);
-}
-
-function wsActive() {
-    return wsConnected && deviceOnBroker && overlayVisible();
-}
-
-/* For messages: what the overlay falls back to without the WebSocket */
-function pollingNote() {
-    return overlayVisible() ? '. Showing detections via HTTP polling' : '';
-}
-
-function updateOverlaySource() {
-    var source = !overlayVisible() ? 'off' : wsActive() ? 'ws' : 'poll';
-    if (source !== overlaySource) {
-        /* The new source may never send the empty list that clears the old
-         * source's boxes (the camera publishes an empty list only once). */
-        overlaySource = source;
-        latestDetections = [];
-        if (polyEditor) polyEditor.redraw(drawDetections);
-    }
-    if (source === 'poll') {
-        startPolling();
-    } else {
-        stopPolling();
-        updateConnectionStatus(source === 'ws' ? 'connected' : 'off');
-    }
-}
-
-function startPolling() {
-    if (polling) return;
-    polling = true;
-    pollGen++;
-    pollFailures = 0;
-    pollSucceeded = false;
-    updateConnectionStatus('connecting');
-    pollDetections();
-}
-
-function stopPolling() {
-    polling = false;
-    pollGen++;
-    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-}
-
-function schedulePoll() {
-    if (polling) pollTimer = setTimeout(pollDetections, POLL_INTERVAL_MS);
-}
-
-function pollDetections() {
-    pollTimer = null;
-    if (!polling) return;
-    if (document.hidden) { schedulePoll(); return; }   /* no load while tab is hidden */
-    var gen = pollGen;   /* a request from before a stop/start must not arm a second loop */
-    $.ajax({ type: 'GET', url: 'objectdetections?list=1', dataType: 'json', cache: false, timeout: 2000,
-        success: function (data) {
-            if (gen !== pollGen) return;
-            if (pollFailures || !pollSucceeded) updateConnectionStatus('polling');
-            pollFailures = 0;
-            pollSucceeded = true;
-            var fresh = data && data.age >= 0 && data.age <= POLL_MAX_AGE_MS;
-            latestDetections = fresh && Array.isArray(data.list) ? data.list : [];
-            if (polyEditor) polyEditor.redraw(drawDetections);
-        },
-        error: function () {
-            if (gen !== pollGen) return;
-            if (++pollFailures === 3) {
-                updateConnectionStatus('disconnected');
-                latestDetections = [];
-                if (polyEditor) polyEditor.redraw(drawDetections);
-            }
-        },
-        complete: function () {
-            if (gen === pollGen) schedulePoll();
-        }
-    });
-}
-
-/* The page follows the camera while it is open: its own broker connection,
- * publish.detections, and the broker settings. The browser's WebSocket can
- * stay up while the camera has lost the broker (network path, changed
- * credentials), and settings can change from another tab or the API; either
- * way no detections would arrive. status, settings and mqtt are read rather
- * than app, which copies the status tree without the status lock.         */
-let deviceCheckTimer = null;
-let deviceCheckBusy  = false;
-let wsStarted        = false;     /* ConnectWebSocketClient has run */
-let publishChanges   = 0;         /* bumped when this page changes publish.detections */
-
-function startDeviceCheck() {
-    if (!deviceCheckTimer) deviceCheckTimer = setInterval(checkDevice, DEVICE_CHECK_MS);
-}
-
-function checkDevice() {
-    if (deviceCheckBusy || document.hidden) return;
-    deviceCheckBusy = true;
-    var changes = publishChanges;
-    function get(url) {
-        return $.ajax({ type: 'GET', url: url, dataType: 'json', cache: false, timeout: 4000 });
-    }
-    $.when(get('status'), get('settings'), get('mqtt'))
-        .done(function (status, settings, mqtt) {
-            applyDeviceState(status[0], settings[0], mqtt[0], changes === publishChanges);
-        })
-        .always(function () { deviceCheckBusy = false; });
-}
-
-/* The settings a WebSocket connection is made with */
-function brokerKey() {
-    var m = app.mqtt || {}, s = app.settings;
-    return JSON.stringify([m.address, m.preTopic, m.user, !!m.passwordSet, s.tls, s.WS_Port, s.WSS_Port]);
-}
-
-function applyDeviceState(status, settings, mqtt, publishCurrent) {
-    /* publish.detections changed elsewhere; left alone while (or since) this page changed it */
-    var toggle = document.getElementById('pageToggle');
-    if (publishCurrent && settings && settings.publish && !toggle.disabled &&
-        !!settings.publish.detections !== !!app.settings.publish.detections) {
-        app.settings.publish.detections = !!settings.publish.detections;
-        toggle.checked = app.settings.publish.detections;
-        setPublishToolsVisible(toggle.checked);
-    }
-
-    var before = brokerKey();
-    if (mqtt) app.mqtt = mqtt;
-    if (settings) ['tls', 'WS_Port', 'WSS_Port'].forEach(function (k) {
-        if (k in settings) app.settings[k] = settings[k];
-    });
-    var cameraMqtt = status && status.mqtt;
-    deviceOnBroker = !(cameraMqtt && cameraMqtt.connected === false);
-
-    /* Connect the first time once the camera is on a broker, and again at once
-     * (not after the backoff) when the broker settings change */
-    if (wsStarted ? brokerKey() !== before : !!(cameraMqtt && cameraMqtt.connected === true)) {
-        wsRetryMs = WS_RETRY_MIN_MS;
-        wsFailureShown = false;
-        ConnectWebSocketClient();
-    }
-    updateOverlaySource();
-}
-
-/* ── MQTT ────────────────────────────────────────────────────────── */
-function ConnectWebSocketClient() {
-    wsStarted = true;
-    if (wsRetryTimer) { clearTimeout(wsRetryTimer); wsRetryTimer = null; }
-    /* Drop the earlier client; its callbacks are ignored from here on */
-    var old = MQTT_Client;
-    MQTT_Client = 0;
-    wsConnected = false;
-    wsConnectedAt = 0;
-    if (old) { try { old.disconnect(); } catch (e) { /* it was not connected */ } }
-    try {
-        var cid  = 'WS-Det-' + app.device.serial + '-' + Math.floor(Math.random() * 10000);
-        var tls  = (location.protocol === 'https:') || app.settings.tls;
-        var port = tls ? app.settings.WSS_Port : app.settings.WS_Port;
-        var client = new Paho.MQTT.Client(app.mqtt.address, port, cid);
-        MQTT_Client = client;
-        client.onConnectionLost = function (resp) { if (client === MQTT_Client) onConnectionLost(resp); };
-        client.onMessageArrived = function (message) { if (client === MQTT_Client) onMessageArrived(message); };
-        var opts = { useSSL: tls, timeout: 3,
-            onSuccess: function () { if (client === MQTT_Client) onConnect(); },
-            onFailure: function (msg) { if (client === MQTT_Client) onFailure(msg); } };
-        if (app.mqtt.user && app.mqtt.user.length)         opts.userName = app.mqtt.user;
-        if (app.mqtt.password && app.mqtt.password.length) opts.password = app.mqtt.password;
-        client.connect(opts);
-    } catch (e) {
-        /* Unusable broker settings (no address, no port): retry with the backoff */
-        MQTT_Client = 0;
-        onFailure({ errorCode: -1, errorMessage: e.message });
-    }
-}
-/* Reconnect with exponential backoff, so a permanent failure (bad credentials,
- * WebSocket port off) does not hit the broker every few seconds all night. */
-const WS_RETRY_MIN_MS = 5000;
-const WS_RETRY_MAX_MS = 10 * 60000;
-const WS_STABLE_MS    = 60000;   /* a connection that lasted this long resets the backoff */
-let wsRetryMs      = WS_RETRY_MIN_MS;
-let wsRetryTimer   = null;
-let wsConnectedAt  = 0;
-let wsFailureShown = false;
-
-function scheduleWsReconnect() {
-    if (wsRetryTimer) return;
-    wsRetryTimer = setTimeout(function () { wsRetryTimer = null; ConnectWebSocketClient(); }, wsRetryMs);
-    wsRetryMs = Math.min(wsRetryMs * 2, WS_RETRY_MAX_MS);
-}
-function onConnect() {
-    MQTT_Client.subscribe(app.mqtt.preTopic + '/detections/' + app.device.serial);
-    wsConnected = true;
-    wsConnectedAt = Date.now();
-    wsFailureShown = false;   /* a later failure is news again */
-    updateOverlaySource();
-}
-function onFailure(msg) {
-    wsConnected = false;
-    updateOverlaySource();
-    /* Paho code 6: the broker refused the login. A broker password never reaches
-     * the browser (the app and mqtt endpoints blank it), so retrying cannot help;
-     * the device check connects again once the broker settings change. */
-    var noPassword = app.mqtt.passwordSet && !(app.mqtt.password && app.mqtt.password.length);
-    if (msg.errorCode === 6 && noPassword) {
-        if (!wsFailureShown) {
-            wsFailureShown = true;
-            showToast('The broker refused the WebSocket login: DataQ does not give the broker password to the browser'
-                      + pollingNote(), 'warning');
-        }
-        return;
-    }
-    if (!wsFailureShown) {
-        wsFailureShown = true;
-        showToast(msg.errorMessage + ' — Check WebSocket in MQTT Settings' + pollingNote(), 'warning');
-    }
-    scheduleWsReconnect();
-}
-function onConnectionLost(resp) {
-    if (wsConnectedAt && Date.now() - wsConnectedAt >= WS_STABLE_MS) wsRetryMs = WS_RETRY_MIN_MS;
-    wsConnectedAt = 0;
-    wsConnected = false;
-    updateOverlaySource();
-    if (resp.errorCode !== 0) {
-        scheduleWsReconnect();
-    }
-}
-function updateConnectionStatus(status) {
-    var el  = document.getElementById('connectionStatus');
-    var msg = document.getElementById('statusMessage');
-    el.className = 'connection-status';
-    el.style.display = status === 'off' ? 'none' : '';   /* no overlay, nothing to report */
-    switch (status) {
-        case 'off':          break;
-        case 'connected':    msg.textContent = 'Connected'; break;
-        case 'polling':      msg.textContent = 'Connected (HTTP polling)'; break;
-        case 'disconnected': el.classList.add('status-disconnected'); msg.textContent = 'Disconnected'; break;
-        default:             el.classList.add('status-connecting');   msg.textContent = status.charAt(0).toUpperCase() + status.slice(1);
-    }
 }
 
 /* ── Video ───────────────────────────────────────────────────────── */
