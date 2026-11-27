@@ -10,6 +10,7 @@
     <script src="js/bootstrap.bundle.min.js"></script>
     <script src="js/media-stream-player.min.js"></script>
     <script src="js/paho-mqtt-min.js"></script>
+    <script src="js/livefeed.js"></script>
 </head>
 <body>
 <div class="d-flex" id="wrapper">
@@ -89,10 +90,10 @@
     </div>
 </div>
 <script>
-let MQTT_Client = 0;
 var app = null;
 var width = 800;
 var height = 450;
+var trackers = {};   /* id -> the object's latest tracker message */
 
 $(document).ready(function() {
 
@@ -109,131 +110,38 @@ $(document).ready(function() {
 			const aspectRatio = app.device.aspect || '16:9';
 			const [aspectWidth, aspectHeight] = aspectRatio.split(':').map(Number);
 			const paddingPercentage = (aspectHeight / aspectWidth) * 100;
-
-			const toggle = document.getElementById('pageToggle');
 			const content = document.getElementById('locationContent');
 
-			toggle.checked = app.settings.publish.tracker;
-			content.classList.toggle('hidden', !app.settings.publish.tracker);
-
-			toggle.addEventListener('change', async function() {
-				try {
-					// Update the settings
-					app.settings.publish.tracker = this.checked;
-					var payload = {
-						publish: app.settings.publish
-					}
-					$.ajax({
-						type: "POST",
-						url: 'settings',
-						contentType: 'application/json',
-						data: JSON.stringify(payload),
-						error: function(xhr, status, error) {
-							showToast("Settings update failed", 'danger');
-						}
-					});
-
-					// Show/hide content
-					content.classList.toggle('hidden', !this.checked);
-				} catch (error) {
-					console.error('Failed to update setting:', error);
-					// Revert the toggle if saving failed
-					this.checked = !this.checked;
-					alert('Failed to update location settings');
-				}
-			});
-
-			updateConnectionStatus('connecting');
-
-			if( app.status.mqtt.connected ) {
-				ConnectWebSocketClient();
-			} else {
-				setTimeout(() => {
-					showToast("DataQ is not connected to a broker.  Please go to MQTT Settings","warning");
-				}, 100);
-			}
+			/* Overlay comes from MQTT over WebSocket when possible, else HTTP polling */
+			LiveFeed(app, {
+				publish: 'tracker', topic: 'tracker', what: 'trackers',
+				clientId: 'WS-' + app.manifest.acapPackageConf.setup.appName + '-',
+				toggle: document.getElementById('pageToggle'),
+				setVisible: function(on) { content.classList.toggle('hidden', !on); },
+				pollUrl: function() { return 'objectdetections?trackers=1'; },
+				pollMs: 250,
+				onPoll: function(data) { showTrackers(data && Array.isArray(data.list) ? data.list : []); },
+				onMessage: function(tracker) {
+					if (tracker.active == false)
+						delete trackers[tracker.id];
+					else
+						trackers[tracker.id] = tracker;
+					DrawTrackers();
+				},
+				onSource:   function() { showTrackers([]); },
+				onPollLost: function() { showTrackers([]); }
+			}).start();
 
 			$('.video-panel').css('padding-top', `${paddingPercentage}%`);
 			PlayVideo(aspectRatio, app.settings.scene.rotation );
 		},
         error: function(response) {
 			showToast("The application is not running",'danger');
-			updateConnectionStatus("Disconnected");
+			$('#connectionStatus').attr('class', 'connection-status status-disconnected');
+			$('#statusMessage').text('Disconnected');
         }
 	});
 });
-
-function ConnectWebSocketClient() {
-	updateConnectionStatus('connecting');
-	const clientID = "WS-" + app.manifest.acapPackageConf.setup.appName + "-" + app.device.serial + "-" + Math.floor(Math.random() * 10000);
-	if(MQTT_Client)
-		delete MQTT_Client;
-
-	// Use WSS if page is loaded over HTTPS
-
-	var tls = app.settings.tls;
-	if( location.protocol === 'https:')
-		tls = true;
-	var port = tls?app.settings.WSS_Port:app.settings.WS_Port;
-
-	MQTT_Client = new Paho.MQTT.Client(app.mqtt.address, port, clientID);
-
-	MQTT_Client.onConnectionLost = onConnectionLost;
-	MQTT_Client.onMessageArrived = onMessageArrived;
-	var connectionOptions = {
-		useSSL: tls,
-		timeout: 3,
-		onSuccess: onConnect,
-		onFailure: onFailure
-	};
-
-	if(app.mqtt.user && app.mqtt.user.length)
-		connectionOptions.userName = app.mqtt.user;
-	if(app.mqtt.password && app.mqtt.password.length)
-		connectionOptions.password = app.mqtt.password;
-
-	MQTT_Client.connect(connectionOptions);
-}
-
-function updateConnectionStatus(status) {
-    const el = document.getElementById('connectionStatus');
-    const msg = document.getElementById('statusMessage');
-    el.className = 'connection-status';
-    switch (status) {
-        case 'connected':
-            msg.textContent = 'Connected';
-            break;
-        case 'disconnected':
-            el.classList.add('status-disconnected');
-            msg.textContent = 'Disconnected';
-            break;
-        case 'connecting':
-        case 'reconnecting':
-            el.classList.add('status-connecting');
-            msg.textContent = status.charAt(0).toUpperCase() + status.slice(1);
-            break;
-    }
-}
-
-function onConnect() {
-	updateConnectionStatus('connected');
-	var topic = app.mqtt.preTopic + "/tracker/" + app.device.serial;
-	MQTT_Client.subscribe(topic);
-}
-
-function onFailure(message) {
-	console.log("onFailure");
-	updateConnectionStatus('disconnected');
-}
-
-function onConnectionLost(responseObject) {
-  if (responseObject.errorCode !== 0) {
-	showToast("Web page lost connection. " + responseObject.errorMessage,"warning");
-	updateConnectionStatus('disconnected');
-  }
-}
-
-var detections = {};
 
 function appendTextCells(row, values) {
 	values.forEach(function(value) {
@@ -243,21 +151,22 @@ function appendTextCells(row, values) {
 	});
 }
 
-function onMessageArrived(message) {
-	var detection = JSON.parse(message.payloadString);
-	if( detection.active == false )
-		delete detections[detection.id];
-	else
-		detections[detection.id] = detection;
+/* A polled list holds every object's latest message: it replaces the set */
+function showTrackers(list) {
+	trackers = {};
+	list.forEach(function(tracker) {
+		if (tracker && tracker.id !== undefined)
+			trackers[tracker.id] = tracker;
+	});
+	DrawTrackers();
+}
 
+function DrawTrackers() {
 	var ctx = document.getElementById('detection-canvas').getContext("2d");
 	if (!ctx)
 		return;
 
-	ctx.beginPath();
 	ctx.clearRect(0, 0, 1000, 1000);
-	ctx.stroke();
-
 	ctx.lineWidth = 3;
 	ctx.strokeStyle = '#FFFF00';
 	ctx.font = "30px Arial";
@@ -268,33 +177,34 @@ function onMessageArrived(message) {
 	tableBody.innerHTML = '';
 
 	ctx.beginPath();
-	for( var id in detections) {
-		detection = detections[id];
-		// Skip invalid detections
-		if (typeof detection !== 'object' || detection === null) return;
+	for (var id in trackers) {
+		var tracker = trackers[id];
+		// Skip invalid messages
+		if (typeof tracker !== 'object' || tracker === null)
+			continue;
 
 		// Draw on canvas
-		ctx.moveTo(detection.bx,detection.by);
-		ctx.lineTo(detection.cx,detection.cy);
-		ctx.rect(detection.x, detection.y, detection.w, detection.h);
-		var text = detection.class || "Undefined";
-		if (detection.hasOwnProperty("confidence"))
-			text += " " + detection.confidence;
+		ctx.moveTo(tracker.bx, tracker.by);
+		ctx.lineTo(tracker.cx, tracker.cy);
+		ctx.rect(tracker.x, tracker.y, tracker.w, tracker.h);
+		var text = tracker.class || "Undefined";
+		if (tracker.hasOwnProperty("confidence"))
+			text += " " + tracker.confidence;
 
 		var age = "";
-		if (detection.hasOwnProperty("age")) {
-			age = detection.age.toFixed(1) + "s";
-			if (detection.age > 60)
-				age = parseInt(detection.age/60) + "m";
-			if (detection.age > 3600)
-				age = parseInt(detection.age/3600) + "h";
+		if (tracker.hasOwnProperty("age")) {
+			age = tracker.age.toFixed(1) + "s";
+			if (tracker.age > 60)
+				age = parseInt(tracker.age/60) + "m";
+			if (tracker.age > 3600)
+				age = parseInt(tracker.age/3600) + "h";
 			text += " " + age;
 		}
-		ctx.fillText(text, detection.x, detection.y-10);
+		ctx.fillText(text, tracker.x, tracker.y-10);
 
 		// Add table row
 		const row = document.createElement('tr');
-		appendTextCells(row, [detection.class, detection.confidence, age, detection.distance, detection.color, detection.color2]);
+		appendTextCells(row, [tracker.class, tracker.confidence, age, tracker.distance, tracker.color, tracker.color2]);
 		tableBody.appendChild(row);
 	}
 	ctx.stroke();

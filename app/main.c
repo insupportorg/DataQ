@@ -640,6 +640,114 @@ Check_Anomaly(cJSON* tracker) {
     }
 }
 
+/*
+ * Latest tracker message per object for the web UI overlay, served by
+ * GET objectdetections?trackers=1 when the browser has no MQTT WebSocket.
+ * It is the set the WebSocket page builds from tracker/<serial>: the last
+ * message of each id until one says active false. Tracker_Data hands each
+ * message over on the main loop and the FastCGI thread prints the set, so all
+ * access goes through the lock. Messages are only kept while a client has
+ * polled within TRACKERS_SNAPSHOT_IDLE_US. An active object repeats its
+ * message every 1.5 s (update_trackers in ObjectDetection.c), which fills the
+ * set within a few seconds of the first poll; an id silent for
+ * TRACKERS_SNAPSHOT_STALE_US is dropped, so a missed exit leaves no box behind.
+ */
+#define TRACKERS_SNAPSHOT_IDLE_US  (5 * G_USEC_PER_SEC)
+#define TRACKERS_SNAPSHOT_STALE_US (5 * G_USEC_PER_SEC)
+typedef struct {
+    cJSON      *tracker;   /* owned */
+    const char *id;        /* in tracker */
+    gint64      time;      /* monotonic us it arrived */
+} tracker_snapshot_t;
+G_LOCK_DEFINE_STATIC(trackers_snapshot);
+static tracker_snapshot_t *trackers_snapshot = NULL;   /* in the order the ids arrived */
+static int    trackers_snapshot_count = 0;
+static int    trackers_snapshot_size = 0;
+static gint64 trackers_snapshot_polled = 0;            /* monotonic us of last poll */
+
+/* Call with the lock held */
+static void Trackers_Snapshot_Remove(int i) {
+    cJSON_Delete(trackers_snapshot[i].tracker);
+    trackers_snapshot_count--;
+    memmove(&trackers_snapshot[i], &trackers_snapshot[i + 1],
+            (size_t)(trackers_snapshot_count - i) * sizeof(tracker_snapshot_t));
+}
+
+/* Takes ownership of tracker: keeps it as its id's latest message, or frees it */
+static void Trackers_Snapshot_Keep(cJSON *tracker) {
+    gint64 now = g_get_monotonic_time();
+    cJSON *idItem = cJSON_GetObjectItem(tracker, "id");
+    const char *id = cJSON_IsString(idItem) ? idItem->valuestring : NULL;
+    int active = cJSON_IsTrue(cJSON_GetObjectItem(tracker, "active"));
+
+    G_LOCK(trackers_snapshot);
+    gboolean wanted = trackers_snapshot_polled &&
+                      (now - trackers_snapshot_polled) < TRACKERS_SNAPSHOT_IDLE_US;
+    if (!wanted) {
+        while (trackers_snapshot_count)
+            Trackers_Snapshot_Remove(trackers_snapshot_count - 1);
+        free(trackers_snapshot);
+        trackers_snapshot = NULL;
+        trackers_snapshot_size = 0;
+    } else if (id) {
+        int i = 0;
+        while (i < trackers_snapshot_count && strcmp(trackers_snapshot[i].id, id) != 0)
+            i++;
+        if (!active) {
+            if (i < trackers_snapshot_count)
+                Trackers_Snapshot_Remove(i);
+        } else {
+            if (i == trackers_snapshot_size) {
+                int size = trackers_snapshot_size ? 2 * trackers_snapshot_size : 16;
+                tracker_snapshot_t *grown = realloc(trackers_snapshot, (size_t)size * sizeof(tracker_snapshot_t));
+                if (grown) {
+                    trackers_snapshot = grown;
+                    trackers_snapshot_size = size;
+                }
+            }
+            if (i < trackers_snapshot_size) {   /* else out of memory: the message is dropped */
+                if (i < trackers_snapshot_count)
+                    cJSON_Delete(trackers_snapshot[i].tracker);
+                else
+                    trackers_snapshot_count++;
+                trackers_snapshot[i].tracker = tracker;
+                trackers_snapshot[i].id = id;
+                trackers_snapshot[i].time = now;
+                tracker = NULL;
+            }
+        }
+    }
+    G_UNLOCK(trackers_snapshot);
+    cJSON_Delete(tracker);
+}
+
+/* {"list":[...]}: each object's latest tracker message. Caller frees with cJSON_free. */
+static char* Trackers_Snapshot_Print(void) {
+    gint64 now = g_get_monotonic_time();
+    cJSON *body = cJSON_CreateObject();
+    cJSON *list = cJSON_AddArrayToObject(body, "list");
+    if (!list) {
+        cJSON_Delete(body);
+        return NULL;
+    }
+    G_LOCK(trackers_snapshot);
+    trackers_snapshot_polled = now;
+    int i = 0;
+    while (i < trackers_snapshot_count) {
+        if (now - trackers_snapshot[i].time > TRACKERS_SNAPSHOT_STALE_US) {
+            Trackers_Snapshot_Remove(i);
+            continue;
+        }
+        cJSON_AddItemReferenceToArray(list, trackers_snapshot[i].tracker);
+        i++;
+    }
+    /* Printed under the lock: the references point into the kept messages */
+    char *json = cJSON_PrintUnformatted(body);
+    G_UNLOCK(trackers_snapshot);
+    cJSON_Delete(body);   /* frees the references, not the messages */
+    return json;
+}
+
 void Tracker_Data(cJSON *tracker, int timer) {
     if (!tracker) return;
     char topic[128];
@@ -693,7 +801,70 @@ void Tracker_Data(cJSON *tracker, int timer) {
     }
     skip_geospace:
 
-    cJSON_Delete(tracker);
+    Trackers_Snapshot_Keep(tracker);   /* takes tracker; nothing may use it after this */
+}
+
+/*
+ * The last published paths for the web UI, served by
+ * GET objectdetections?paths=<seq>&boot=<boot> when the browser has no MQTT
+ * WebSocket. Publish_Path keeps each one printed, numbered from 1. A poll gets
+ * the paths after the seq it has seen ("all":false), or every kept path
+ * ("all":true) when it cannot carry on from that seq: -1 for a first poll, a
+ * gap longer than the kept paths, or a seq from before an app restart. Seqs
+ * restart at 1 with the app, so a poll sends back the boot of the response it
+ * got its seq from, and another boot means another run of the app.
+ * Publish_Path writes on the main loop and the FastCGI thread reads, under
+ * the lock.
+ */
+#define RECENT_PATHS_MAX 10
+G_LOCK_DEFINE_STATIC(recent_paths);
+static char  *recent_paths[RECENT_PATHS_MAX];   /* path seq s at (s - 1) % RECENT_PATHS_MAX, owned */
+static gint64 recent_paths_seq = 0;              /* seq of the newest path; 0 = none yet */
+static gint64 recent_paths_boot = 0;             /* this run of the app: wall clock in us at the first poll */
+
+static void Recent_Paths_Add(cJSON *path) {
+    char *json = cJSON_PrintUnformatted(path);
+    if (!json)
+        return;
+    G_LOCK(recent_paths);
+    char **slot = &recent_paths[recent_paths_seq % RECENT_PATHS_MAX];
+    char *old = *slot;
+    *slot = json;
+    recent_paths_seq++;
+    G_UNLOCK(recent_paths);
+    cJSON_free(old);
+}
+
+/* {"boot":B,"seq":N,"all":bool,"list":[...]}: the kept paths after since,
+ * where since is a seq from a response with this boot. Caller frees. */
+static char* Recent_Paths_Print(gint64 since, gint64 boot) {
+    G_LOCK(recent_paths);
+    if (!recent_paths_boot)
+        recent_paths_boot = g_get_real_time();
+    gint64 newest = recent_paths_seq;
+    gint64 oldest = newest > RECENT_PATHS_MAX ? newest - RECENT_PATHS_MAX + 1 : 1;
+    gboolean all = boot != recent_paths_boot || since < oldest - 1 || since > newest;
+    gint64 from = all ? oldest : since + 1;
+    size_t length = 128;   /* the wrapper: two 20-digit numbers and the rest */
+    for (gint64 s = from; s <= newest; s++)
+        length += strlen(recent_paths[(s - 1) % RECENT_PATHS_MAX]) + 1;
+    char *body = malloc(length);
+    if (body) {
+        size_t n = (size_t)snprintf(body, length,
+                                    "{\"boot\":%" G_GINT64_FORMAT ",\"seq\":%" G_GINT64_FORMAT ",\"all\":%s,\"list\":[",
+                                    recent_paths_boot, newest, all ? "true" : "false");
+        for (gint64 s = from; s <= newest; s++) {
+            const char *json = recent_paths[(s - 1) % RECENT_PATHS_MAX];
+            size_t size = strlen(json);
+            if (s > from)
+                body[n++] = ',';
+            memcpy(body + n, json, size);
+            n += size;
+        }
+        memcpy(body + n, "]}", 3);
+    }
+    G_UNLOCK(recent_paths);
+    return body;
 }
 
 void Publish_Path( cJSON* path ){
@@ -710,6 +881,7 @@ void Publish_Path( cJSON* path ){
     char topic[128];
 	snprintf(topic, sizeof(topic), "path/%s", ACAP_DEVICE_Prop("serial"));
 	MQTT_Publish_JSON(topic, path, 0, 0);
+	Recent_Paths_Add(path);
 
     cJSON* statusPaths = ACAP_STATUS_Object("detections", "paths");
 	if (statusPaths) {
@@ -1181,6 +1353,36 @@ static void ProcessOccupancy(cJSON* list) {
 
 int lasty_detections_was_empty = 0;
 
+/*
+ * Latest detection list for the web UI overlay, served by
+ * GET objectdetections?list=1 when the browser has no MQTT WebSocket.
+ * Detections_Data hands each list over on the main loop (ObjectDetection
+ * dispatches its callbacks there), and the FastCGI thread prints it, so all
+ * access goes through the lock. The list is kept, not printed, per frame:
+ * only a poll pays for the JSON. Lists are only kept while a client has
+ * polled within DETECTIONS_SNAPSHOT_IDLE_US.
+ */
+#define DETECTIONS_SNAPSHOT_IDLE_US (5 * G_USEC_PER_SEC)
+G_LOCK_DEFINE_STATIC(detections_snapshot);
+static cJSON *detections_snapshot = NULL;      /* latest list, owned */
+static gint64 detections_snapshot_time = 0;    /* monotonic us */
+static gint64 detections_snapshot_polled = 0;  /* monotonic us of last poll */
+
+/* Takes ownership of list: keeps it as the snapshot, or frees it when no one polls */
+static void Detections_Snapshot_Keep(cJSON *list) {
+    gint64 now = g_get_monotonic_time();
+    G_LOCK(detections_snapshot);
+    gboolean wanted = detections_snapshot_polled &&
+                      (now - detections_snapshot_polled) < DETECTIONS_SNAPSHOT_IDLE_US;
+    cJSON *old = detections_snapshot;
+    detections_snapshot = wanted ? list : NULL;
+    detections_snapshot_time = wanted ? now : 0;
+    G_UNLOCK(detections_snapshot);
+    cJSON_Delete(old);
+    if (!wanted)
+        cJSON_Delete(list);
+}
+
 void Detections_Data(cJSON *list) {
     char topic[128];
     if (publishDetections) {
@@ -1197,7 +1399,7 @@ void Detections_Data(cJSON *list) {
     if (publishOccupancy)
         ProcessOccupancy(list);
 
-    cJSON_Delete(list);
+    Detections_Snapshot_Keep(list);   /* takes list; nothing may use it after this */
 }
 
 void Event_Callback(cJSON *event, void* userdata) {
@@ -1511,6 +1713,69 @@ static void HTTP_ObjectDetections(const ACAP_HTTP_Response response, const ACAP_
         return;
     }
 
+    /* GET objectdetections?list=1 -> latest detection list for the UI overlay */
+    char *list_param = ACAP_HTTP_Request_Param(request, "list");
+    if (list_param) {
+        free(list_param);
+        gint64 now = g_get_monotonic_time();
+        char *json = NULL;
+        gint64 taken = 0;
+        /* Printed under the lock: the main loop frees the list when it hands
+         * over the next one. That waits at most one print, a few times a second. */
+        G_LOCK(detections_snapshot);
+        detections_snapshot_polled = now;
+        if (detections_snapshot) {
+            json = cJSON_PrintUnformatted(detections_snapshot);
+            taken = detections_snapshot_time;
+        }
+        G_UNLOCK(detections_snapshot);
+
+        /* age: ms since the list was captured; -1 = nothing captured yet */
+        gint64 age = json ? (now - taken) / 1000 : -1;
+        char *body = g_strdup_printf("{\"age\":%" G_GINT64_FORMAT ",\"list\":%s}",
+                                     age, json ? json : "[]");
+        cJSON_free(json);
+        ACAP_HTTP_Header_JSON(response);
+        ACAP_HTTP_Respond_Data(response, strlen(body), body);
+        g_free(body);
+        return;
+    }
+
+    /* GET objectdetections?trackers=1 -> latest tracker message per object */
+    char *trackers_param = ACAP_HTTP_Request_Param(request, "trackers");
+    if (trackers_param) {
+        free(trackers_param);
+        char *body = Trackers_Snapshot_Print();
+        if (!body) {
+            ACAP_HTTP_Respond_Error(response, 500, "Failed to create response");
+            return;
+        }
+        ACAP_HTTP_Header_JSON(response);
+        ACAP_HTTP_Respond_Data(response, strlen(body), body);
+        cJSON_free(body);
+        return;
+    }
+
+    /* GET objectdetections?paths=<seq>&boot=<boot> -> paths published after seq
+     * (-1, or a boot from another run of the app: all kept) */
+    char *paths_param = ACAP_HTTP_Request_Param(request, "paths");
+    if (paths_param) {
+        gint64 since = g_ascii_strtoll(paths_param, NULL, 10);
+        free(paths_param);
+        char *boot_param = ACAP_HTTP_Request_Param(request, "boot");
+        gint64 boot = boot_param ? g_ascii_strtoll(boot_param, NULL, 10) : 0;
+        free(boot_param);
+        char *body = Recent_Paths_Print(since, boot);
+        if (!body) {
+            ACAP_HTTP_Respond_Error(response, 500, "Failed to create response");
+            return;
+        }
+        ACAP_HTTP_Header_JSON(response);
+        ACAP_HTTP_Respond_Data(response, strlen(body), body);
+        free(body);
+        return;
+    }
+
     cJSON *result = cJSON_CreateObject();
     if (!result) {
         ACAP_HTTP_Respond_Error(response, 500, "Failed to create response");
@@ -1645,6 +1910,13 @@ int main(void) {
     openlog(APP_PACKAGE, LOG_PID | LOG_CONS, LOG_USER);
     LOG("------ Starting ACAP Service ------\n");
 
+    /* Own the default main context from the start, before ACAP_Init starts
+     * the FastCGI thread. g_main_context_invoke() from any other thread (FastCGI,
+     * the VOD subscriber) then always queues onto the main loop, also during
+     * startup (see od_queue_callbacks in ObjectDetection.c), while calls from
+     * this thread still run at once. g_main_loop_run() nests on this ownership. */
+    g_main_context_acquire(NULL);
+
     cJSON* settings = ACAP_Init(APP_PACKAGE, Settings_Updated_Callback);
     HandleVersionUpdateConfigurations(settings);
 
@@ -1706,6 +1978,7 @@ int main(void) {
     Main_MQTT_Status(MQTT_DISCONNECTING);
     MQTT_Cleanup();
     ACAP_Cleanup();
+    g_main_context_release(NULL);
     closelog();
     return 0;
 }
