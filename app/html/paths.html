@@ -70,6 +70,7 @@
 									<div id="video-view" style="width: 800px; height: 450px;">
                                         <div id="video" style="width:100%; height:100%; position:absolute; top:0; left:0;"></div>
                                         <canvas id="detection-canvas" width="1000" height="1000" style="width:100%; height:100%; position:absolute; top:0px; left:0px;"></canvas>
+                                        <canvas id="live-canvas" width="1000" height="1000" style="width:100%; height:100%; position:absolute; top:0px; left:0px; z-index:3; pointer-events:none;"></canvas>
 										<canvas id="settings-canvas" width="1000" height="1000" style="width:100%; height:100%; position:absolute; top:0px; left:0px; z-index:10; pointer-events:auto; border:2px solid red;"></canvas>
 									</div>
 								</div>
@@ -182,6 +183,7 @@ $(document).ready(function() {
                 onSource: function(source) {
                     if (source === 'poll') pathSeq = -1;
                     if (source === 'ws') catchUpPaths();
+                    if (source === 'off') stopBoxes(); else startBoxes();
                 }
             });
             feed.start();
@@ -301,6 +303,81 @@ function addPaths(list, replace) {
     while( paths.length > MAX_PATHS )
         paths.shift();
     DrawPaths();
+}
+
+/* ── Live boxes ──────────────────────────────────────────────────
+ * Boxes of the objects in the scene now, whose paths are not done yet. They
+ * come from polling the camera's detection list over HTTP whichever source
+ * the paths come from: over the WebSocket they would need Publish Detections
+ * on. Polled only while paths are shown, and drawn on their own canvas so
+ * the paths and the table are not redrawn with every poll. */
+const BOX_POLL_MS = 250;
+const BOX_MAX_AGE_MS = 2000;   /* older polled lists are treated as empty */
+var boxPolling = false;
+var boxGen = 0;                /* bumped on start/stop; older responses are ignored */
+var boxTimer = null;
+var boxFailures = 0;
+
+function startBoxes() {
+    if (boxPolling) return;
+    boxPolling = true;
+    boxGen++;
+    boxFailures = 0;
+    pollBoxes();
+}
+
+function stopBoxes() {
+    boxPolling = false;
+    boxGen++;
+    if (boxTimer) { clearTimeout(boxTimer); boxTimer = null; }
+    DrawBoxes([]);
+}
+
+function scheduleBoxes() {
+    if (boxPolling) boxTimer = setTimeout(pollBoxes, BOX_POLL_MS);
+}
+
+function pollBoxes() {
+    boxTimer = null;
+    if (!boxPolling) return;
+    if (document.hidden) { scheduleBoxes(); return; }   /* no load while tab is hidden */
+    var gen = boxGen;   /* a request from before a stop/start must not arm a second loop */
+    $.ajax({ type: 'GET', url: 'objectdetections?list=1', dataType: 'json', cache: false, timeout: 2000,
+        success: function(data) {
+            if (gen !== boxGen) return;
+            boxFailures = 0;
+            var fresh = data && data.age >= 0 && data.age <= BOX_MAX_AGE_MS;
+            DrawBoxes(fresh && Array.isArray(data.list) ? data.list : []);
+        },
+        error: function() {
+            if (gen !== boxGen) return;
+            if (++boxFailures === 3) DrawBoxes([]);   /* no stale boxes while the camera is unreachable */
+        },
+        complete: function() {
+            if (gen === boxGen) scheduleBoxes();
+        }
+    });
+}
+
+function DrawBoxes(list) {
+    var ctx = document.getElementById('live-canvas').getContext("2d");
+    if (!ctx)
+        return;
+    ctx.clearRect(0, 0, 1000, 1000);
+    if (!list.length)
+        return;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#00FFFF';
+    ctx.font = "30px Arial";
+    ctx.fillStyle = '#00FFFF';
+    ctx.beginPath();
+    list.forEach(function(d) {
+        if (!d) return;
+        ctx.rect(d.x, d.y, d.w, d.h);
+        var text = (d.class || 'Unknown') + (d.confidence != null ? ' ' + d.confidence + '%' : '');
+        ctx.fillText(text, d.x, d.y > 30 ? d.y - 8 : d.y + d.h + 26);
+    });
+    ctx.stroke();
 }
 
 function PlayVideo(aspect, rotation) {
