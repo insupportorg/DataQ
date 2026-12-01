@@ -84,6 +84,7 @@ typedef struct {
     char id[32];
     char class_name[64];
     int confidence;
+    int max_confidence; // highest confidence since the object passed the scene filter (valid)
     int x, y, w, h;
     int cx, cy;
     int bx, by;
@@ -185,6 +186,17 @@ static void note_listed_repeat(detection_cache_entry_t *entry, double now) {
     entry->idle_duration = (now - entry->idle_start_time) / 1000.0;
     if (entry->idle_duration > entry->max_idle_duration)
         entry->max_idle_duration = floor((entry->idle_duration * 10) + 0.5) / 10.0;
+}
+
+// The tracker messages carry the highest confidence since the object passed the scene filter,
+// as maxConfidence. The frame that passes it is rarely published itself: its message is built
+// before the entry is updated, and a still object is only republished by the 1 s timer with the
+// latest frame's confidence. A consumer with the same threshold can tell from any message that
+// the object passed. Like valid, it is kept for as long as the entry is (a wake from maxIdle,
+// a cut-off rebirth) and starts over with a new entry.
+static void note_confidence(detection_cache_entry_t *entry, int confidence) {
+    if (entry->valid && confidence > entry->max_confidence)
+        entry->max_confidence = confidence;
 }
 
 static int tracker_is_stale(const detection_cache_entry_t *entry, double now) {
@@ -532,6 +544,7 @@ static cJSON* build_tracker_json(detection_cache_entry_t *entry, int timer, bool
 
     cJSON_AddStringToObject(obj, "class", label);
     cJSON_AddNumberToObject(obj, "confidence", entry->confidence);
+    cJSON_AddNumberToObject(obj, "maxConfidence", entry->max_confidence);
     cJSON_AddNumberToObject(obj, "age", entry->age);
     cJSON_AddNumberToObject(obj, "distance", entry->distance/10);
     cJSON_AddNumberToObject(obj, "directions", entry->directions);
@@ -896,6 +909,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             entry->age = 0.0f;
             entry->max_idle_duration = 0;
             entry->valid = valid;
+            note_confidence(entry, entry->confidence);
             entry->idle = false;
 			entry->speed = 0;
 			entry->maxSpeed = 0;
@@ -957,6 +971,8 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                     entry->class_name[sizeof(entry->class_name) - 1] = '\0';
                     entry->active = obj->active;
                     entry->confidence = obj->confidence;
+                    // The new identity keeps valid, and with it the highest confidence
+                    note_confidence(entry, entry->confidence);
                     entry->x = rx;
                     entry->y = ry;
                     entry->w = rw;
@@ -1079,6 +1095,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             entry->age = round(10.0 * ((now - entry->birthTime) / 1000.0)) / 10.0;
             if( entry->valid == false && valid == true)
                 entry->valid = true;
+            note_confidence(entry, entry->confidence);
             if (entry->attributes) {
                 free(entry->attributes);
                 entry->attributes = NULL;

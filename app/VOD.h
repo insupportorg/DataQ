@@ -16,7 +16,7 @@ typedef struct {
 
 typedef struct {
     char id[32];        // String version of unique id
-    float confidence;   // Maximum class score during tracking
+    float confidence;   // Score of the last accepted detection
     int type;           // Class type (id) of maximum confidence
     char class_name[64];// Class name of the type
     int x, y, w, h;     // [0..1000] coordinates, top-left origo

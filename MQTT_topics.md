@@ -113,6 +113,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
   "id": "abc123",
   "class": "Human",
   "confidence": 87,
+  "maxConfidence": 92,
   "x": 412, "y": 530, "w": 80, "h": 200,
   "cx": 452, "cy": 630,
   "age": 3.2,
@@ -138,7 +139,8 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 |---|---|---|
 | `id` | String | Unique tracking ID |
 | `class` | String | Detected class label |
-| `confidence` | Integer | Confidence 0–100 |
+| `confidence` | Integer | Confidence 0–100 of the last accepted detection |
+| `maxConfidence` | Integer | Highest confidence since the object passed the scene filter, so at least the scene `confidence` it passed. An object is published from then on whatever its later confidence, and the passing frame itself is often not published, so a consumer applying the same threshold checks this field rather than `confidence`. Kept through a wake from `maxIdle` and a cut-off rebirth |
 | `x`, `y`, `w`, `h` | Integer | Bounding box in [0,1000] view space |
 | `cx`, `cy` | Integer | Center-of-gravity, per the scene `cog` setting: box center, bottom-center, or estimated feet (Ceiling / Fisheye (feet)) |
 | `age` | Float | Total seconds in scene |
