@@ -70,6 +70,14 @@ static int class_match(cJSON* a, cJSON* b) {
     return strcmp(clsA->valuestring, clsB->valuestring) == 0;
 }
 
+// How sure a path is of its current class: its confidence, or, on a path whose class changed,
+// classConfidence, the highest confidence since the change (see Path_Update_Class in main.c)
+static int class_confidence(cJSON* path) {
+    cJSON* item = cJSON_GetObjectItem(path, "classConfidence");
+    if(!item) item = cJSON_GetObjectItem(path, "confidence");
+    return item ? item->valueint : 0;
+}
+
 // Compute travel direction using up to MAX_ANGLE_PTS consecutive pairs
 // (either at the start or end of a path) and return their circular mean.
 // This is far more robust than using just a single noisy pair.
@@ -149,19 +157,31 @@ static cJSON* merge_paths(cJSON* a, cJSON* b) {
     double ageB = ageB_obj ? ageB_obj->valuedouble : 0.0;
     cJSON_ReplaceItemInObjectCaseSensitive(merged,"age", cJSON_CreateNumber(ageA+ageB));
 
-    // confidence is the highest of the two (a path's confidence is its highest during tracking).
-    // If allow_class_switch is enabled, the class comes from the path with the higher confidence.
+    // confidence is the highest of the two (a path's confidence is its highest during tracking,
+    // possibly under an earlier class). If allow_class_switch is enabled, the class comes from
+    // the path that is surer of its current class (class_confidence).
     cJSON* confA_obj = cJSON_GetObjectItem(a,"confidence");
     cJSON* confB_obj = cJSON_GetObjectItem(b,"confidence");
     int confA = confA_obj ? confA_obj->valueint : 0;
     int confB = confB_obj ? confB_obj->valueint : 0;
-    if(stitch_allow_class_switch && confB > confA) {
+    int confidence = confA > confB ? confA : confB;
+    int classConfA = class_confidence(a);
+    int classConfB = class_confidence(b);
+    int classConf = classConfA;
+    if(class_match(a, b)) {
+        if(classConfB > classConf) classConf = classConfB;
+    } else if(stitch_allow_class_switch && classConfB > classConfA) {
         cJSON* classB = cJSON_GetObjectItem(b,"class");
         if(classB && classB->valuestring) {
             cJSON_ReplaceItemInObjectCaseSensitive(merged,"class", cJSON_CreateString(classB->valuestring));
+            classConf = classConfB;
         }
     }
-    cJSON_ReplaceItemInObjectCaseSensitive(merged,"confidence", cJSON_CreateNumber(confA > confB ? confA : confB));
+    cJSON_ReplaceItemInObjectCaseSensitive(merged,"confidence", cJSON_CreateNumber(confidence));
+    // Kept for a further stitch only where it differs from confidence
+    cJSON_DeleteItemFromObjectCaseSensitive(merged, "classConfidence");
+    if(classConf != confidence)
+        cJSON_AddNumberToObject(merged, "classConfidence", classConf);
 
     // dx = x_last - x_first, dy = y_last - y_first
     int totalPoints = cJSON_GetArraySize(merged_arr);

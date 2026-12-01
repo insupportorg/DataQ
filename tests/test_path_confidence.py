@@ -7,10 +7,16 @@ paths = "\n".join(function(main, signature) for signature in (
     "static void Path_Add_Box(",
     "static int Path_Tracker_Confidence(",
     "static void Path_Raise_Confidence(",
+    "static void Path_Update_Class(",
     "cJSON* ProcessPaths(",
 ))
 stitch = (APP / "Stitch.c").read_text(encoding="utf-8-sig")
-merge = function(stitch, "static double point_distance(") + "\n" + function(stitch, "static cJSON* merge_paths(")
+merge = "\n".join(function(stitch, signature) for signature in (
+    "static double point_distance(",
+    "static int class_match(",
+    "static int class_confidence(",
+    "static cJSON* merge_paths(",
+))
 
 run(r'''
 #include <math.h>
@@ -26,10 +32,11 @@ static int stitch_allow_class_switch = 0;
 ''' + paths + "\n" + merge + r'''
 
 /* maxConfidence < 0: a message without it */
+static const char *tracker_class = "Human";
 static cJSON* tracker(const char *id, double timestamp, int active, int cx, int confidence, int maxConfidence) {
     cJSON* obj = cJSON_CreateObject();
     cJSON_AddStringToObject(obj, "id", id);
-    cJSON_AddStringToObject(obj, "class", "Human");
+    cJSON_AddStringToObject(obj, "class", tracker_class);
     cJSON_AddNumberToObject(obj, "confidence", confidence);
     if (maxConfidence >= 0) cJSON_AddNumberToObject(obj, "maxConfidence", maxConfidence);
     cJSON_AddNumberToObject(obj, "age", 2);
@@ -67,10 +74,12 @@ static int exit_confidence(const char *id, double timestamp, int confidence, int
     cJSON_Delete(obj);
     return result;
 }
-static cJSON* segment(const char *cls, int confidence, int x) {
+/* classConfidence < 0: a path whose class never changed */
+static cJSON* segment_since(const char *cls, int confidence, int classConfidence, int x) {
     cJSON* path = cJSON_CreateObject();
     cJSON_AddStringToObject(path, "class", cls);
     cJSON_AddNumberToObject(path, "confidence", confidence);
+    if (classConfidence >= 0) cJSON_AddNumberToObject(path, "classConfidence", classConfidence);
     cJSON_AddNumberToObject(path, "age", 2);
     cJSON_AddNumberToObject(path, "dx", 0); cJSON_AddNumberToObject(path, "dy", 0);
     cJSON_AddNumberToObject(path, "bx", x); cJSON_AddNumberToObject(path, "by", 0);
@@ -85,6 +94,12 @@ static cJSON* segment(const char *cls, int confidence, int x) {
         cJSON_AddItemToArray(arr, point);
     }
     return path;
+}
+static cJSON* segment(const char *cls, int confidence, int x) { return segment_since(cls, confidence, -1, x); }
+static const char* class_of(cJSON* path) { return cJSON_GetObjectItem(path, "class")->valuestring; }
+static int class_confidence_of(cJSON* path) {
+    cJSON* item = cJSON_GetObjectItem(path, "classConfidence");
+    return item ? item->valueint : -1;
 }
 static cJSON* merged_of(const char *clsA, int confA, const char *clsB, int confB) {
     cJSON* a = segment(clsA, confA, 0);
@@ -124,8 +139,64 @@ int main(void) {
     CHECK(strcmp(cJSON_GetObjectItem(merged, "class")->valuestring, "Car") == 0);
     cJSON_Delete(merged);
 
+    /* A class change: confidence stays the highest over the path, classConfidence starts over */
+    step("9", 1000, 10, 90, 90);
+    CHECK(class_confidence_of(cJSON_GetObjectItem(PathCache, "9")) == -1);
+    tracker_class = "Bike";
+    step("9", 2000, 30, 55, 90);
+    cJSON* changed = cJSON_GetObjectItem(PathCache, "9");
+    CHECK(strcmp(class_of(changed), "Bike") == 0);
+    CHECK(cached_confidence("9") == 90 && class_confidence_of(changed) == 55);
+    step("9", 3000, 50, 60, 90);
+    CHECK(class_confidence_of(changed) == 60);
+    step("9", 4000, 70, 50, 90);
+    CHECK(class_confidence_of(changed) == 60);
+    tracker_class = "Human";
+
+    /* The class switch compares how sure each segment is of its current class: a Bike segment
+     * at 60 whose 90 was scored as Human loses to a Human segment at 85 */
+    cJSON* a = segment_since("Bike", 90, 60, 0);
+    cJSON* b = segment("Human", 85, 100);
+    merged = merge_paths(a, b);
+    CHECK(strcmp(class_of(merged), "Human") == 0);
+    CHECK(cJSON_GetObjectItem(merged, "confidence")->valueint == 90);
+    CHECK(class_confidence_of(merged) == 85);
+    cJSON_Delete(merged);
+    cJSON_Delete(a);
+    cJSON_Delete(b);
+    /* Same class: the surer of the two, dropped where it equals confidence */
+    a = segment_since("Human", 90, 60, 0);
+    b = segment("Human", 85, 100);
+    merged = merge_paths(a, b);
+    CHECK(cJSON_GetObjectItem(merged, "confidence")->valueint == 90 && class_confidence_of(merged) == 85);
+    cJSON_Delete(merged);
+    cJSON_Delete(b);
+    b = segment("Human", 95, 100);
+    merged = merge_paths(a, b);
+    CHECK(cJSON_GetObjectItem(merged, "confidence")->valueint == 95 && class_confidence_of(merged) == -1);
+    cJSON_Delete(merged);
+    cJSON_Delete(a);
+    cJSON_Delete(b);
+    stitch_allow_class_switch = 0;
+
+    /* An exit finalizes the path whatever it reports, also distance and age 0 */
+    step("10", 1000, 10, 80, 80);
+    step("10", 2000, 30, 80, 80);
+    cJSON* exit_message = tracker("10", 3000, 0, 30, 80, 80);
+    cJSON_ReplaceItemInObject(exit_message, "distance", cJSON_CreateNumber(0));
+    cJSON_ReplaceItemInObject(exit_message, "age", cJSON_CreateNumber(0));
+    cJSON* finalized = ProcessPaths(exit_message);
+    CHECK(finalized && !cJSON_GetObjectItem(PathCache, "10"));
+    cJSON_Delete(finalized);
+    cJSON_Delete(exit_message);
+    /* An active message without them neither starts nor updates a path */
+    cJSON* still = tracker("11", 1000, 1, 10, 80, 80);
+    cJSON_ReplaceItemInObject(still, "distance", cJSON_CreateNumber(0));
+    CHECK(ProcessPaths(still) == NULL && !cJSON_GetObjectItem(PathCache, "11"));
+    cJSON_Delete(still);
+
     cJSON_Delete(PathCache);
-    puts("PASS: path confidence is the highest during tracking, also when stitched.");
+    puts("PASS: path confidence is the highest during tracking, also when stitched; exits always finalize.");
     return 0;
 }
 ''', sources=("cJSON.c",))

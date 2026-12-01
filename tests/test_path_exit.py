@@ -7,12 +7,14 @@ helpers = "\n".join(function(source, signature) for signature in (
     "static void Path_Add_Box(",
     "static int Path_Tracker_Confidence(",
     "static void Path_Raise_Confidence(",
+    "static void Path_Update_Class(",
     "cJSON* ProcessPaths(",
 ))
 run(r'''
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "cJSON.h"
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "Failed: %s at %d\n", #condition, __LINE__); exit(1); } } while (0)
 int GeoSpace_transform(int x, int y, double *lat, double *lon) { (void)x; (void)y; (void)lat; (void)lon; return 0; }

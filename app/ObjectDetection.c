@@ -188,14 +188,14 @@ static void note_listed_repeat(detection_cache_entry_t *entry, double now) {
         entry->max_idle_duration = floor((entry->idle_duration * 10) + 0.5) / 10.0;
 }
 
-// The tracker messages carry the highest confidence since the object passed the scene filter,
-// as maxConfidence. The frame that passes it is rarely published itself: its message is built
-// before the entry is updated, and a still object is only republished by the 1 s timer with the
-// latest frame's confidence. A consumer with the same threshold can tell from any message that
-// the object passed. Like valid, it is kept for as long as the entry is (a wake from maxIdle,
-// a cut-off rebirth) and starts over with a new entry.
-static void note_confidence(detection_cache_entry_t *entry, int confidence) {
-    if (entry->valid && confidence > entry->max_confidence)
+// The tracker and detections messages carry, as maxConfidence, the highest confidence of a frame
+// that passed the scene filter. The frame that passes it is often not published itself: a still
+// object is only republished by the 1 s timer with the latest frame's confidence. A consumer with
+// the same threshold can tell from any message that the object passed. Only passing frames count, so a frame in an exclusion zone, outside the AOI
+// or the size limits does not raise it. Like valid, it is kept for as long as the entry is (a wake
+// from maxIdle, a cut-off rebirth) and starts over with a new entry.
+static void note_confidence(detection_cache_entry_t *entry, int confidence, bool frame_valid) {
+    if (frame_valid && confidence > entry->max_confidence)
         entry->max_confidence = confidence;
 }
 
@@ -475,8 +475,11 @@ typedef struct {
 
 static GQueue od_callback_queue = G_QUEUE_INIT;   /* guarded by detection_mutex */
 
-/* Call with detection_mutex held. Takes ownership of detections and trackers. */
+/* Call with detection_mutex held. Takes ownership of detections and trackers. The producers
+ * g_list_prepend their tracker messages, so trackers is newest first: this turns it into
+ * production order, so that e.g. a cut-off death goes out before the rebirth of the same id. */
 static void od_queue_callbacks(cJSON *detections, GList *trackers) {
+    trackers = g_list_reverse(trackers);
     if (!detections && !trackers)
         return;
     od_callback_batch_t *batch = malloc(sizeof(od_callback_batch_t));
@@ -647,6 +650,7 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
         if (ObjectDetection_Blacklisted(label)) { cJSON_Delete(obj); continue; }
         cJSON_AddStringToObject(obj, "class", label);
         cJSON_AddNumberToObject(obj, "confidence", entry->confidence);
+        cJSON_AddNumberToObject(obj, "maxConfidence", entry->max_confidence);
         cJSON_AddNumberToObject(obj, "age", entry->age);
         cJSON_AddNumberToObject(obj, "distance", entry->distance/10);
         cJSON_AddNumberToObject(obj, "x", entry->x);
@@ -909,7 +913,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             entry->age = 0.0f;
             entry->max_idle_duration = 0;
             entry->valid = valid;
-            note_confidence(entry, entry->confidence);
+            note_confidence(entry, entry->confidence, valid);
             entry->idle = false;
 			entry->speed = 0;
 			entry->maxSpeed = 0;
@@ -972,7 +976,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                     entry->active = obj->active;
                     entry->confidence = obj->confidence;
                     // The new identity keeps valid, and with it the highest confidence
-                    note_confidence(entry, entry->confidence);
+                    note_confidence(entry, entry->confidence, valid);
                     entry->x = rx;
                     entry->y = ry;
                     entry->w = rw;
@@ -1030,6 +1034,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                 }
             }
             float dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
+            bool moved = false;
             if (dist < IDLE_THRESHOLD_PCT) {
                 if (!entry->idle) {
                     entry->idle = true;
@@ -1065,17 +1070,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
 				if( entry->speed > entry->maxSpeed )
 					entry->maxSpeed = entry->speed;
                 entry->idle = false;
-                bool should_publish = false;
-                cJSON *tracker_json = build_tracker_json(entry, 0, &should_publish);
-                if (should_publish && tracker_json) {
-                    tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                    if (cb_data) {
-                        cb_data->payload = cJSON_Duplicate(tracker_json, 1);
-                        cb_data->timer = 0;
-                        pending_tracker_callbacks = g_list_prepend(pending_tracker_callbacks, cb_data);
-                    }
-                    cJSON_Delete(tracker_json);
-                }
+                moved = true;
                 entry->idle_duration = 0.0f;
                 entry->idle_start_time = now;
                 entry->prev_cx = cx;
@@ -1095,15 +1090,32 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             entry->age = round(10.0 * ((now - entry->birthTime) / 1000.0)) / 10.0;
             if( entry->valid == false && valid == true)
                 entry->valid = true;
-            note_confidence(entry, entry->confidence);
+            note_confidence(entry, entry->confidence, valid);
             if (entry->attributes) {
                 free(entry->attributes);
                 entry->attributes = NULL;
                 entry->num_attributes = 0;
             }
             entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
-            entry->active = obj->active;
 			Adjust_For_VehicleType(entry);
+            // A movement is published from the updated entry: this frame's position, box, dx/dy,
+            // timestamp and confidence with the distance and speed the move brought, so a path
+            // gets every step and each point's dwell. It is built with the previous active, so a
+            // frame that also ends the object sends the move, then build_detections_json its end.
+            if (moved) {
+                bool should_publish = false;
+                cJSON *tracker_json = build_tracker_json(entry, 0, &should_publish);
+                if (should_publish && tracker_json) {
+                    tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
+                    if (cb_data) {
+                        cb_data->payload = cJSON_Duplicate(tracker_json, 1);
+                        cb_data->timer = 0;
+                        pending_tracker_callbacks = g_list_prepend(pending_tracker_callbacks, cb_data);
+                    }
+                    cJSON_Delete(tracker_json);
+                }
+            }
+            entry->active = obj->active;
         }
     }
 
@@ -1154,26 +1166,8 @@ static void od_reset_locked(void) {
             }
         }
 
-        // Build trackers for valid objects
-        GHashTableIter validIter;
-        gpointer vkey, vvalue;
-        g_hash_table_iter_init(&validIter, validCache);
-        while (g_hash_table_iter_next(&validIter, &vkey, &vvalue)) {
-            detection_cache_entry_t *entry = (detection_cache_entry_t*)vvalue;
-            bool should_publish = false;
-            cJSON *tracker_json = build_tracker_json(entry, 0, &should_publish);
-            if (should_publish && tracker_json) {
-                tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                if (cb_data) {
-                    cb_data->payload = cJSON_Duplicate(tracker_json, 1);
-                    cb_data->timer = 0;
-                    pending_tracker_callbacks = g_list_prepend(pending_tracker_callbacks, cb_data);
-                }
-                cJSON_Delete(tracker_json);
-            }
-        }
-
-        // Build detections for valid objects
+        // Build detections for valid objects. As they are all inactive now, this also builds
+        // the final tracker message of each, once.
         cJSON *detections_json = build_detections_json(validCache, &pending_tracker_callbacks);
         detections_payload = detections_json ? cJSON_Duplicate(detections_json, 1) : NULL;
         if (detections_json) cJSON_Delete(detections_json);
@@ -1237,13 +1231,16 @@ gboolean update_trackers(gpointer user_data) {
             continue;
         }
         if( entry->active == true && now - entry->last_published_tracker > 1500 ) {
+            // A maxIdle sleep's exit is no repeat: the object ends for consumers and a wake is
+            // a new birth, so it goes out as timer 0 and ends the path like any other exit
+            int timer = (entry->sleep && !entry->trackerSleep) ? 0 : 1;
             bool should_publish = false;
-            cJSON *tracker_json = build_tracker_json(entry, 1, &should_publish);
+            cJSON *tracker_json = build_tracker_json(entry, timer, &should_publish);
             if (should_publish && tracker_json) {
                 tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
                 if (cb_data) {
                     cb_data->payload = cJSON_Duplicate(tracker_json, 1);
-                    cb_data->timer = 1;
+                    cb_data->timer = timer;
                     pending_callbacks = g_list_prepend(pending_callbacks, cb_data);
                 }
                 cJSON_Delete(tracker_json);

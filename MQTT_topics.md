@@ -75,6 +75,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
       "id": "abc123",
       "class": "Human",
       "confidence": 87,
+      "maxConfidence": 92,
       "x": 412, "y": 530, "w": 80, "h": 200,
       "age": 3.2,
       "idle": 0.0,
@@ -92,7 +93,8 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 |---|---|---|
 | `id` | String | Unique tracking ID |
 | `class` | String | Detected class label |
-| `confidence` | Integer | Detection confidence 0–100 |
+| `confidence` | Integer | Confidence 0–100 of the last accepted detection |
+| `maxConfidence` | Integer | Highest confidence of a frame that passed the scene filter, as in `tracker/{serial}`. A consumer applying the scene threshold checks this field rather than `confidence` |
 | `x`, `y` | Integer | Top-left corner in [0,1000] view space |
 | `w`, `h` | Integer | Width and height in [0,1000] view space |
 | `age` | Float | Seconds the object has been tracked |
@@ -105,7 +107,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 ## tracker/{serial}
 
 **Retained:** no  
-**Trigger:** Every detection cycle per tracked object. Final message has `active: false`.  
+**Trigger:** At birth and on every significant movement, with that frame's position, and about every 1.5 s while the object stands still. Final message has `active: false`. With scene `maxIdle`, an object idle for longer also gets `active: false`, and when it moves again it is born again: new `birth`, `bx`/`by`, `age` and `distance`.  
 **Enable/disable:** `publish.tracker`
 
 ```jsonc
@@ -140,7 +142,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 | `id` | String | Unique tracking ID |
 | `class` | String | Detected class label |
 | `confidence` | Integer | Confidence 0–100 of the last accepted detection |
-| `maxConfidence` | Integer | Highest confidence since the object passed the scene filter, so at least the scene `confidence` it passed. An object is published from then on whatever its later confidence, and the passing frame itself is often not published, so a consumer applying the same threshold checks this field rather than `confidence`. Kept through a wake from `maxIdle` and a cut-off rebirth |
+| `maxConfidence` | Integer | Highest confidence of a frame that passed the scene filter, so at least the scene `confidence`. A frame outside the area of interest, in an exclusion zone or outside the size limits does not count. An object is published from its first passing frame on whatever its later confidence, and the passing frame itself is often not published, so a consumer applying the same threshold checks this field rather than `confidence`. Kept through a wake from `maxIdle` and a cut-off rebirth |
 | `x`, `y`, `w`, `h` | Integer | Bounding box in [0,1000] view space |
 | `cx`, `cy` | Integer | Center-of-gravity, per the scene `cog` setting: box center, bottom-center, or estimated feet (Ceiling / Fisheye (feet)) |
 | `age` | Float | Total seconds in scene |
@@ -163,7 +165,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 ## path/{serial}
 
 **Retained:** no  
-**Trigger:** When a tracked object leaves the scene, if it has ≥ 3 sampled positions.  
+**Trigger:** When a tracked object leaves the scene, or idles for longer than the scene `maxIdle` (moving again starts a new path), if it has ≥ 3 sampled positions.  
 **Enable/disable:** `publish.path`
 
 ```jsonc
@@ -196,7 +198,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 | Field | Type | Description |
 |---|---|---|
 | `class` | String | Detected class label |
-| `confidence` | Integer | Max confidence during tracking: the tracker's `maxConfidence`, so at least the scene `confidence`. A stitched path has the higher of its segments' |
+| `confidence` | Integer | Max confidence during tracking: the tracker's `maxConfidence`, so at least the scene `confidence`. It may have been scored under an earlier `class`. A stitched path has the higher of its segments'. With Allow Class Switch, a stitched path takes the `class` of the segment with the higher confidence in its class: its `confidence`, or, for a segment whose class changed, its highest confidence since the change |
 | `age` | Float | Total seconds in scene |
 | `distance` | Float | Percent of 2D view traversed (can exceed 100) |
 | `dx`, `dy` | Integer | Net x/y displacement (right/down = positive) |
@@ -308,6 +310,7 @@ Additional fields are event-specific and come from the Axis event system.
   "id": "abc123",
   "active": true,
   "confidence": 87,
+  "maxConfidence": 92,
   "distance": 12.5,
   "serial": "B8A44F7ADD87",
   "name": "Front entrance",

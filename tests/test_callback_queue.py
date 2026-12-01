@@ -51,13 +51,16 @@ typedef struct { GList *head, *tail; unsigned length; } GQueue;
 typedef struct { int locked; } GMutex;
 static void g_mutex_lock(GMutex *m) { CHECK(!m->locked); m->locked = 1; }
 static void g_mutex_unlock(GMutex *m) { CHECK(m->locked); m->locked = 0; }
-static GList* g_list_append(GList *list, void *data) {
-    GList *node = calloc(1, sizeof(GList)), *last = list;
-    node->data = data;
-    if (!list) return node;
-    while (last->next) last = last->next;
-    last->next = node; node->prev = last;
-    return list;
+static GList* g_list_prepend(GList *list, void *data) {
+    GList *node = calloc(1, sizeof(GList));
+    node->data = data; node->next = list;
+    if (list) list->prev = node;
+    return node;
+}
+static GList* g_list_reverse(GList *list) {
+    GList *last = NULL;
+    while (list) { last = list; list = last->next; last->next = last->prev; last->prev = list; }
+    return last;
 }
 static void g_list_free(GList *list) { while (list) { GList *next = list->next; free(list); list = next; } }
 static void g_queue_push_tail(GQueue *q, void *data) {
@@ -121,7 +124,7 @@ static GList* tracker(GList *trackers, const char *id, int timer) {
     cb->payload = cJSON_CreateObject();
     cJSON_AddStringToObject(cb->payload, "id", id);
     cb->timer = timer;
-    return g_list_append(trackers, cb);
+    return g_list_prepend(trackers, cb);   /* as the producers build their lists */
 }
 /* One producer step: queue under the mutex, flush after it */
 static void produce(cJSON *detections, GList *trackers) {

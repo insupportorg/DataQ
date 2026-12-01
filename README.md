@@ -164,7 +164,8 @@ MQTT Heartbeat published every 15 minutes
 | **maxIdle**| `float` (seconds) | The maximum idle time the object had while in scene |
 | **speed**  | `float`| The speed is distance/age and represents %movement of the view / seconds |
 | **maxSpeed**  | `float`| The highest speed detected of the object |
-| **confidence** | `int` (0–100) | Detection confidence score. Use thresholding to discard low-confidence objects and minimize false positives. |
+| **confidence** | `int` (0–100) | Detection confidence score of the last accepted detection. In a path: the highest confidence during tracking (the tracker's **maxConfidence**). |
+| **maxConfidence** | `int` (0–100) | Trackers, detections and geospace: the highest confidence of a detection that passed the scene filter, so at least the scene confidence. An object stays published whatever its later confidence, so to apply your own threshold and minimize false positives, use this field rather than **confidence**. |
 | **timestamp**  | `int` (epoch seconds/milliseconds) | Last frame time where the object was seen. Useful for synchronization and gap detection. |
 | **color, color2** | `string` (label) | Primary and secondary detected color labels (e.g., `"red"`, `"blue"`). Helps with descriptive analytics (red car, blue shirt). May be `null` if unavailable. |
 | **anomaly**   | `string` (Reason) | Only included if the anomaly service detected anomaly in Tracker or paths |
@@ -199,7 +200,7 @@ Automatically merges path segments from the same physical object that temporaril
 **Settings:**
 - **Max Duration (s)** — Maximum gap between the end of one path and the start of the next for them to be considered the same object (1–10 seconds).
 - **Angle Threshold (°)** — Maximum allowed difference between the direction of the outgoing and incoming paths (0–90°). Set to 0 to ignore direction entirely.
-- **Allow Class Switch** — When enabled, objects can be matched even if their classification label changes (e.g., "vehicle" → "car"). The label with the highest confidence is kept.
+- **Allow Class Switch** — When enabled, objects can be matched even if their classification label changes (e.g., "vehicle" → "car"). The label of the segment with the higher confidence in it is kept: the segment's highest confidence while it had that label.
 - **Stitch Area** — An area in the video where objects are expected to disappear and reappear. Only paths that end or start within this area are candidates for stitching.
 
 **Tips:**

@@ -104,6 +104,11 @@ static GList* g_list_prepend(GList *list, void *data) {
     if (list) list->prev = node;
     return node;
 }
+static GList* g_list_reverse(GList *list) {
+    GList *last = NULL;
+    while (list) { last = list; list = last->next; last->next = last->prev; last->prev = list; }
+    return last;
+}
 static void g_list_free(GList *list) { while (list) { GList *next = list->next; free(list); list = next; } }
 typedef struct { GList *head, *tail; unsigned length; } GQueue;
 #define G_QUEUE_INIT { NULL, NULL, 0 }
@@ -129,19 +134,21 @@ static void g_main_context_invoke(void *context, GSourceFunc function, gpointer 
 static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return NULL; }
 ''' + body + r'''
 
-typedef struct { char id[32]; int active, confidence, max_confidence; double birth; } message_t;
+typedef struct { char id[32]; int timer, active, confidence, max_confidence, cx; double birth, timestamp; } message_t;
 static message_t messages[64];
 static int count = 0;
 static void capture(cJSON *tracker, int timer) {
-    (void)timer;
     CHECK(count < 64);
     message_t *m = &messages[count++];
+    m->timer = timer;
     strncpy(m->id, cJSON_GetObjectItem(tracker, "id")->valuestring, sizeof(m->id) - 1);
     m->active = cJSON_IsTrue(cJSON_GetObjectItem(tracker, "active"));
     m->confidence = cJSON_GetObjectItem(tracker, "confidence")->valueint;
     cJSON *max = cJSON_GetObjectItem(tracker, "maxConfidence");
     m->max_confidence = max ? max->valueint : -1;
     m->birth = cJSON_GetObjectItem(tracker, "birth")->valuedouble;
+    m->cx = cJSON_GetObjectItem(tracker, "cx")->valueint;
+    m->timestamp = cJSON_GetObjectItem(tracker, "timestamp")->valuedouble;
     cJSON_Delete(tracker);
 }
 
@@ -195,6 +202,22 @@ int main(void) {
     frame_at(t + 5100, "2", 80, 100, 100, true);
     CHECK(count == 1 && messages[0].confidence == 80 && messages[0].max_confidence == 80);
 
+    /* Only frames that pass the scene filter raise it: not one in an exclusion zone */
+    configure("{\"confidence\":60,\"exclusions\":[{\"polygon\":[{\"x\":600,\"y\":0},{\"x\":1000,\"y\":0},"
+              "{\"x\":1000,\"y\":1000},{\"x\":600,\"y\":1000}]}]}");
+    frame_at(t + 5150, "6", 62, 400, 400, true);
+    CHECK(count == 1 && messages[0].max_confidence == 62);
+    frame_at(t + 5250, "6", 97, 700, 400, true);    /* center 725: excluded */
+    CHECK(count == 2 && messages[1].confidence == 97 && messages[1].max_confidence == 62);
+    /* A movement reports the frame it moved in, with this frame's position and time */
+    CHECK(messages[1].cx == 725 && messages[1].timestamp == t + 5250 && messages[1].timer == 0);
+    frame_at(t + 5350, "6", 40, 400, 400, true);    /* moves back */
+    CHECK(count == 3 && messages[2].confidence == 40 && messages[2].max_confidence == 62);
+    CHECK(messages[2].cx == 425 && messages[2].timestamp == t + 5350);
+    timer_at(t + 7000);
+    CHECK(count == 4 && messages[3].confidence == 40 && messages[3].max_confidence == 62);
+    configure("{\"confidence\":60}");
+
     /* Never passing publishes nothing */
     count = 0;
     frame_at(t + 5200, "3", 59, 700, 100, true);
@@ -211,6 +234,7 @@ int main(void) {
     frame_at(w + 1400, "5", 45, 400, 400, true);   /* idle 1.2 s > maxIdle */
     timer_at(w + 2000);
     CHECK(count == 2 && !messages[1].active);
+    CHECK(messages[1].timer == 0);                 /* an exit, not a repeat: it ends the path */
     frame_at(w + 2100, "5", 45, 600, 400, true);   /* moves: wakes */
     CHECK(count == 3 && messages[2].active);
     CHECK(messages[2].birth == w + 2100);
@@ -223,16 +247,16 @@ int main(void) {
     CHECK(count == 1 && messages[0].max_confidence == 70);
     frame_at(c + 100, "4", 40, 940, 400, true);    /* center 965: leaves the cut-off area */
     CHECK(count == 3);
-    int ended = 0, reborn = 0;
-    for (int i = 1; i < 3; i++) {
-        if (!messages[i].active && messages[i].birth == c) ended = 1;
-        if (messages[i].active && messages[i].birth == c + 100 &&
-            messages[i].confidence == 40 && messages[i].max_confidence == 70) reborn = 1;
-    }
-    CHECK(ended && reborn);
+    /* The old identity ends before the same id is born again */
+    CHECK(!messages[1].active && messages[1].birth == c);
+    CHECK(messages[2].active && messages[2].birth == c + 100);
+    CHECK(messages[2].confidence == 40 && messages[2].max_confidence == 70);
 
-    /* A scene change starts every object over */
-    configure("{\"confidence\":60}");
+    /* A scene change ends every object once, and starts every object over */
+    count = 0;
+    ObjectDetection_Config(cJSON_Parse("{\"confidence\":60}"));
+    CHECK(count == 1 && !messages[0].active && strcmp(messages[0].id, "4") == 0);
+    count = 0;
     frame_at(c + 1000, "4", 40, 400, 400, true);
     timer_at(c + 3000);
     CHECK(count == 0);

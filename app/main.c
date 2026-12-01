@@ -139,6 +139,32 @@ static void Path_Raise_Confidence(cJSON* path, int confidence) {
         cJSON_SetNumberValue(item, confidence);
 }
 
+/* A path takes the latest class. Once the class changes, classConfidence holds the highest
+ * confidence since, which Stitch.c compares to pick the class of a stitched path: the path's
+ * confidence is its highest over the whole path and may belong to the earlier class. Internal,
+ * like the points' t: Publish_Path strips it. */
+static void Path_Update_Class(cJSON* path, cJSON* tracker) {
+    cJSON* class = cJSON_GetObjectItem(tracker, "class");
+    if (!class || !class->valuestring) return;
+    cJSON* item = cJSON_GetObjectItem(tracker, "confidence");
+    int confidence = item ? item->valueint : 0;
+    cJSON* pathClass = cJSON_GetObjectItem(path, "class");
+    cJSON* classConfidence = cJSON_GetObjectItem(path, "classConfidence");
+    if (pathClass && pathClass->valuestring && strcmp(pathClass->valuestring, class->valuestring) == 0) {
+        if (classConfidence && confidence > classConfidence->valueint)
+            cJSON_SetNumberValue(classConfidence, confidence);
+        return;
+    }
+    if (pathClass)
+        cJSON_ReplaceItemInObject(path, "class", cJSON_CreateString(class->valuestring));
+    else
+        cJSON_AddStringToObject(path, "class", class->valuestring);
+    if (classConfidence)
+        cJSON_SetNumberValue(classConfidence, confidence);
+    else
+        cJSON_AddNumberToObject(path, "classConfidence", confidence);
+}
+
 cJSON* ProcessPaths(cJSON* tracker) {
     if (!PathCache)
         PathCache = cJSON_CreateObject();
@@ -155,15 +181,15 @@ cJSON* ProcessPaths(cJSON* tracker) {
                  cJSON_GetObjectItem(tracker, "active")->type == cJSON_True : 0;
 
     int confidence = Path_Tracker_Confidence(tracker);
-    if (!confidence) return 0;
-
     double age = cJSON_GetObjectItem(tracker, "age") ?
                  cJSON_GetObjectItem(tracker, "age")->valuedouble : 0;
-    if (!age) return 0;
-
     double distance = cJSON_GetObjectItem(tracker, "distance") ?
                       cJSON_GetObjectItem(tracker, "distance")->valuedouble : 0;
-    if (!distance) return 0;
+
+    // A path starts, and is updated, once the object has a confidence and has aged and moved.
+    // An exit always finalizes the path, whatever it reports: a path left in PathCache would
+    // never be published.
+    if (active && (!confidence || !age || !distance)) return 0;
 
     // Get timestamps from tracker (passed from ObjectDetection.c)
     double currentTimestamp = cJSON_GetObjectItem(tracker, "timestamp") ?
@@ -260,7 +286,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
         // ============================================================
         // UPDATE EXISTING PATH - Tracker still active
         // ============================================================
-        cJSON_ReplaceItemInObject(path, "class", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "class"), 1));
+        Path_Update_Class(path, tracker);
         Path_Raise_Confidence(path, confidence);
         cJSON_ReplaceItemInObject(path, "age", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "age"), 1));
         cJSON_ReplaceItemInObject(path, "distance", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "distance"), 1));
@@ -810,10 +836,12 @@ void Tracker_Data(cJSON *tracker, int timer) {
                 cJSON* geoAge = cJSON_GetObjectItem(tracker, "age");
                 cJSON* geoIdle = cJSON_GetObjectItem(tracker, "idle");
                 cJSON* geoConfidence = cJSON_GetObjectItem(tracker, "confidence");
+                cJSON* geoMaxConfidence = cJSON_GetObjectItem(tracker, "maxConfidence");
                 cJSON* geoDistance = cJSON_GetObjectItem(tracker, "distance");
                 if (geoAge) cJSON_AddNumberToObject(geospaceObject, "age", geoAge->valuedouble);
                 if (geoIdle) cJSON_AddNumberToObject(geospaceObject, "idle", geoIdle->valuedouble);
                 if (geoConfidence) cJSON_AddNumberToObject(geospaceObject, "confidence", geoConfidence->valuedouble);
+                if (geoMaxConfidence) cJSON_AddNumberToObject(geospaceObject, "maxConfidence", geoMaxConfidence->valuedouble);
                 if (geoDistance) cJSON_AddNumberToObject(geospaceObject, "distance", geoDistance->valuedouble);
             }
             snprintf(topic, sizeof(topic), "geospace/%s", ACAP_DEVICE_Prop("serial"));
@@ -897,9 +925,11 @@ void Publish_Path( cJSON* path ){
 		cJSON_Delete(path);
 		return;
 	}
-	// Strip internal 't' timestamps from path points (used for stitching, not needed in published data)
+	// Strip internal 't' timestamps from path points and the path's classConfidence (used for
+	// stitching, not needed in published data)
 	for (cJSON* pt = pathArray->child; pt != NULL; pt = pt->next)
 		cJSON_DeleteItemFromObject(pt, "t");
+	cJSON_DeleteItemFromObject(path, "classConfidence");
     char topic[128];
 	snprintf(topic, sizeof(topic), "path/%s", ACAP_DEVICE_Prop("serial"));
 	MQTT_Publish_JSON(topic, path, 0, 0);
