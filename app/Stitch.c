@@ -149,23 +149,19 @@ static cJSON* merge_paths(cJSON* a, cJSON* b) {
     double ageB = ageB_obj ? ageB_obj->valuedouble : 0.0;
     cJSON_ReplaceItemInObjectCaseSensitive(merged,"age", cJSON_CreateNumber(ageA+ageB));
 
-    // If allow_class_switch is enabled, use class from path with highest confidence
-    if(stitch_allow_class_switch) {
-        cJSON* confA_obj = cJSON_GetObjectItem(a,"confidence");
-        cJSON* confB_obj = cJSON_GetObjectItem(b,"confidence");
-        int confA = confA_obj ? confA_obj->valueint : 0;
-        int confB = confB_obj ? confB_obj->valueint : 0;
-
-        // If B has higher confidence, use its class
-        if(confB > confA) {
-            cJSON* classB = cJSON_GetObjectItem(b,"class");
-            if(classB && classB->valuestring) {
-                cJSON_ReplaceItemInObjectCaseSensitive(merged,"class", cJSON_CreateString(classB->valuestring));
-            }
+    // confidence is the highest of the two (a path's confidence is its highest during tracking).
+    // If allow_class_switch is enabled, the class comes from the path with the higher confidence.
+    cJSON* confA_obj = cJSON_GetObjectItem(a,"confidence");
+    cJSON* confB_obj = cJSON_GetObjectItem(b,"confidence");
+    int confA = confA_obj ? confA_obj->valueint : 0;
+    int confB = confB_obj ? confB_obj->valueint : 0;
+    if(stitch_allow_class_switch && confB > confA) {
+        cJSON* classB = cJSON_GetObjectItem(b,"class");
+        if(classB && classB->valuestring) {
+            cJSON_ReplaceItemInObjectCaseSensitive(merged,"class", cJSON_CreateString(classB->valuestring));
         }
-        // Also update confidence to the maximum
-        cJSON_ReplaceItemInObjectCaseSensitive(merged,"confidence", cJSON_CreateNumber(confA > confB ? confA : confB));
     }
+    cJSON_ReplaceItemInObjectCaseSensitive(merged,"confidence", cJSON_CreateNumber(confA > confB ? confA : confB));
 
     // dx = x_last - x_first, dy = y_last - y_first
     int totalPoints = cJSON_GetArraySize(merged_arr);

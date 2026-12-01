@@ -5,6 +5,8 @@ source = (APP / "main.c").read_text(encoding="utf-8-sig")
 helpers = "\n".join(function(source, signature) for signature in (
     "static void Path_Add_Box_From(",
     "static void Path_Add_Box(",
+    "static int Path_Tracker_Confidence(",
+    "static void Path_Raise_Confidence(",
     "cJSON* ProcessPaths(",
 ))
 run(r'''

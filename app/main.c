@@ -117,6 +117,28 @@ static void Path_Add_Box(cJSON* pos, cJSON* tracker) {
     Path_Add_Box_From(pos, tracker, "x", "y", "w", "h");
 }
 
+/* The highest confidence a tracker message shows for its object: maxConfidence, the highest
+ * since the object passed the scene filter, or confidence from a message without it. */
+static int Path_Tracker_Confidence(cJSON* tracker) {
+    cJSON* item = cJSON_GetObjectItem(tracker, "confidence");
+    cJSON* max = cJSON_GetObjectItem(tracker, "maxConfidence");
+    int confidence = item ? item->valueint : 0;
+    if (max && max->valueint > confidence)
+        confidence = max->valueint;
+    return confidence;
+}
+
+/* A path's confidence is the highest during tracking, so a consumer filtering paths by the
+ * scene confidence keeps every path DataQ publishes. The frame that passed the filter is
+ * seldom a path update itself, and timer repeats do not update paths at all. */
+static void Path_Raise_Confidence(cJSON* path, int confidence) {
+    cJSON* item = cJSON_GetObjectItem(path, "confidence");
+    if (!item)
+        cJSON_AddNumberToObject(path, "confidence", confidence);
+    else if (confidence > item->valueint)
+        cJSON_SetNumberValue(item, confidence);
+}
+
 cJSON* ProcessPaths(cJSON* tracker) {
     if (!PathCache)
         PathCache = cJSON_CreateObject();
@@ -132,8 +154,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
     int active = cJSON_GetObjectItem(tracker, "active") ?
                  cJSON_GetObjectItem(tracker, "active")->type == cJSON_True : 0;
 
-    int confidence = cJSON_GetObjectItem(tracker, "confidence") ?
-                     cJSON_GetObjectItem(tracker, "confidence")->valueint : 0;
+    int confidence = Path_Tracker_Confidence(tracker);
     if (!confidence) return 0;
 
     double age = cJSON_GetObjectItem(tracker, "age") ?
@@ -240,7 +261,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
         // UPDATE EXISTING PATH - Tracker still active
         // ============================================================
         cJSON_ReplaceItemInObject(path, "class", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "class"), 1));
-        cJSON_ReplaceItemInObject(path, "confidence", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "confidence"), 1));
+        Path_Raise_Confidence(path, confidence);
         cJSON_ReplaceItemInObject(path, "age", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "age"), 1));
         cJSON_ReplaceItemInObject(path, "distance", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "distance"), 1));
 
@@ -339,6 +360,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
             // Ensures path properties match final tracker state
             cJSON_ReplaceItemInObject(path, "age", cJSON_CreateNumber(age));
             cJSON_ReplaceItemInObject(path, "distance", cJSON_CreateNumber(distance));
+            Path_Raise_Confidence(path, confidence);
 
             // Update other final metadata
             cJSON* pathAnomalyItem = cJSON_GetObjectItem(tracker, "anomaly");

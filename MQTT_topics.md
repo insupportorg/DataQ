@@ -196,7 +196,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 | Field | Type | Description |
 |---|---|---|
 | `class` | String | Detected class label |
-| `confidence` | Integer | Max confidence during tracking |
+| `confidence` | Integer | Max confidence during tracking: the tracker's `maxConfidence`, so at least the scene `confidence`. A stitched path has the higher of its segments' |
 | `age` | Float | Total seconds in scene |
 | `distance` | Float | Percent of 2D view traversed (can exceed 100) |
 | `dx`, `dy` | Integer | Net x/y displacement (right/down = positive) |
