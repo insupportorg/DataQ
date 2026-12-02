@@ -11,6 +11,12 @@ start = source.index(start_marker) + len(start_marker)
 body = source[start:source.index("int ObjectDetection_Init(")]
 clock = function(source, "static double get_epoch_ms(")
 body = body.replace(clock, "static double fake_now;\nstatic double get_epoch_ms() { return fake_now; }")
+main = (APP / "main.c").read_text(encoding="utf-8-sig")
+paths = "\n".join(function(main, signature) for signature in (
+    "static void Path_Add_Box_From(", "static void Path_Add_Box(",
+    "static int Path_Tracker_Confidence(", "static void Path_Raise_Confidence(",
+    "static void Path_Update_Class(", "cJSON* ProcessPaths(",
+))
 
 run(r'''
 #include <math.h>
@@ -134,6 +140,11 @@ static void g_main_context_invoke(void *context, GSourceFunc function, gpointer 
 static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return NULL; }
 ''' + body + r'''
 
+static cJSON *PathCache;
+static double ACAP_DEVICE_Timestamp(void) { return fake_now; }
+static int GeoSpace_transform(int x, int y, double *lat, double *lon) { return 0; }
+''' + paths + r'''
+
 typedef struct { char id[32], label[64]; int timer, active, confidence, max_confidence, class_confidence, cx; double birth, timestamp; } message_t;
 static message_t messages[64];
 static int count = 0;
@@ -153,6 +164,15 @@ static void capture(cJSON *tracker, int timer) {
     cJSON *class_peak = cJSON_GetObjectItem(tracker, "classConfidence");
     m->class_confidence = class_peak ? class_peak->valueint : -1;
     cJSON_Delete(tracker);
+}
+
+static cJSON *completed_paths;
+static void capture_paths(cJSON *tracker, int timer) {
+    if (!timer) {
+        cJSON *path = ProcessPaths(tracker);
+        if (path) cJSON_AddItemToArray(completed_paths, path);
+    }
+    capture(tracker, timer);
 }
 
 static void classified_frame_at(double now, const char *id, float confidence, int x, int y, bool updated,
@@ -254,9 +274,10 @@ int main(void) {
     CHECK(count == 1 && strcmp(messages[0].label, "Truck") == 0 && messages[0].max_confidence == 65);
     classified_frame_at(t + 10600, "7", 99, 400, 400, true, "vehicle", "car");
     CHECK(count == 1);
-    classified_frame_at(t + 10800, "7", 62, 500, 400, true, "animal", NULL);
+    /* VOD retains vehicle_type on the id across raw class changes. */
+    classified_frame_at(t + 10800, "7", 62, 500, 400, true, "animal", "car");
     CHECK(count == 2 && strcmp(messages[1].label, "Animal") == 0 && messages[1].max_confidence == 65);
-    frame_at(t + 11000, "7", 95, 600, 400, true);    /* published label Human is ignored too */
+    classified_frame_at(t + 11000, "7", 95, 600, 400, true, "human", "truck");
     CHECK(count == 2);
     classified_frame_at(t + 11200, "7", 61, 700, 400, true, "animal", NULL);
     CHECK(count == 3 && messages[2].max_confidence == 65);
@@ -291,12 +312,11 @@ int main(void) {
     CHECK(count == 1 && messages[0].max_confidence == 70);
     frame_at(w + 200, "5", 45, 400, 400, true);
     frame_at(w + 1400, "5", 45, 400, 400, true);   /* idle 1.2 s > maxIdle */
-    timer_at(w + 2000);
     CHECK(count == 2 && !messages[1].active);
     CHECK(messages[1].timer == 0);                 /* an exit, not a repeat: it ends the path */
-    frame_at(w + 2100, "5", 45, 600, 400, true);   /* moves: wakes */
+    frame_at(w + 1450, "5", 45, 600, 400, true);   /* wakes before the next timer */
     CHECK(count == 3 && messages[2].active);
-    CHECK(messages[2].birth == w + 2100);
+    CHECK(messages[2].birth == w + 1450);
     CHECK(messages[2].confidence == 45 && messages[2].max_confidence == 70);
     CHECK(messages[2].class_confidence == 45); /* class score starts over in this segment */
 
@@ -346,6 +366,55 @@ int main(void) {
     classified_frame_at(s + 1200, "8", 63, 300, 400, true, "vehicle", "bus");
     CHECK(count == 3 && messages[1].class_confidence == 45 && messages[2].class_confidence == 63);
     CHECK(messages[1].max_confidence == 95 && messages[2].max_confidence == 95);
+
+    /* A filtered first move leaves the birth point after one second. The first
+     * movement delivered to ProcessPaths is nine seconds later. */
+    configure("{\"confidence\":60}");
+    completed_paths = cJSON_CreateArray();
+    trackerCallback = capture_paths;
+    const double d = t + 80000;
+    frame_at(d,         "9", 30, 100, 400, true);
+    frame_at(d + 1000,  "9", 40, 350, 400, true);
+    frame_at(d + 2000,  "9", 70, 350, 400, true);
+    timer_at(d + 3000);
+    frame_at(d + 5000,  "9", 70, 350, 400, true);
+    frame_at(d + 8000,  "9", 70, 350, 400, true);
+    frame_at(d + 10000, "9", 70, 500, 400, true);
+    frame_at(d + 10100, "9", 70, 600, 400, true);
+    end_at(d + 10200, "9");
+    CHECK(cJSON_GetArraySize(completed_paths) == 1);
+    cJSON *path = cJSON_GetArrayItem(completed_paths, 0);
+    cJSON *points = cJSON_GetObjectItem(path, "path");
+    CHECK(cJSON_GetArraySize(points) == 3);
+    CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 0), "d")->valuedouble == 1);
+    CHECK(cJSON_GetObjectItem(path, "dwell")->valuedouble == 1);
+
+    /* Two publishable paths on one id. A listed repeat crosses maxIdle, then a
+     * movement starts the second path before the next timer can run. */
+    configure("{\"confidence\":60,\"maxIdle\":1}");
+    const double r = t + 100000;
+    frame_at(r,        "10", 70, 100, 400, true);
+    frame_at(r + 100,  "10", 70, 200, 400, true);
+    frame_at(r + 200,  "10", 70, 300, 400, true);
+    frame_at(r + 1250, "10", 0, 300, 400, false);
+    CHECK(cJSON_GetArraySize(completed_paths) == 2);
+    frame_at(r + 1300, "10", 70, 400, 400, true);
+    frame_at(r + 1600, "10", 70, 500, 400, true);
+    frame_at(r + 1700, "10", 70, 600, 400, true);
+    frame_at(r + 2800, "10", 0, 600, 400, false);
+    CHECK(cJSON_GetArraySize(completed_paths) == 3 && count == 8);
+    timer_at(r + 4800);
+    end_at(r + 4900, "10");
+    CHECK(count == 8);  /* sleeping tracker already ended */
+    for (int i = 1; i <= 2; ++i) {
+        path = cJSON_GetArrayItem(completed_paths, i);
+        points = cJSON_GetObjectItem(path, "path");
+        CHECK(cJSON_GetArraySize(points) == 3);
+        CHECK(cJSON_GetObjectItem(path, "timestamp")->valuedouble == (i == 1 ? r : r + 1300));
+        CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 0), "d")->valuedouble == (i == 1 ? 0.1 : 0.3));
+    }
+    cJSON_Delete(completed_paths);
+    cJSON_Delete(PathCache);
 
     puts("PASS: tracker messages carry the confidence the object passed with, through repeats, wakes and rebirths.");
     return 0;

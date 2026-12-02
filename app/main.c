@@ -221,7 +221,9 @@ cJSON* ProcessPaths(cJSON* tracker) {
 
         double birthTime = cJSON_GetObjectItem(tracker, "birth") ?
                           cJSON_GetObjectItem(tracker, "birth")->valuedouble : currentTimestamp;
-        double birthDwell = fmax(0.0, (currentTimestamp - birthTime) / 1000.0);
+        cJSON* birthDwellItem = cJSON_GetObjectItem(tracker, "birthDwell");
+        double birthDwell = birthDwellItem ? birthDwellItem->valuedouble :
+                            fmax(0.0, (currentTimestamp - birthTime) / 1000.0);
         cJSON_AddNumberToObject(path, "timestamp", birthTime);
         cJSON_AddNumberToObject(path, "dwell", birthDwell);
         cJSON_AddStringToObject(path, "id", id);
@@ -801,6 +803,7 @@ void Tracker_Data(cJSON *tracker, int timer) {
     if (publishPath && !timer && tracker)
 		Stitch_Path(ProcessPaths(tracker));
 
+    cJSON_DeleteItemFromObject(tracker, "birthDwell");
     cJSON_DeleteItemFromObject(tracker, "classConfidence");
     cJSON_DeleteItemFromObject(tracker, "previousTimestamp");
     cJSON_DeleteItemFromObject(tracker, "maxIdle");

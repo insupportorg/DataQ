@@ -96,6 +96,7 @@ typedef struct {
     double last_listed; // ms epoch of the last scene that mentioned this id
     double previousTimestamp; // ms epoch
     double birthTime; // ms epoch
+    double birth_dwell; // seconds until the first significant movement of this segment
     int prev_cx, prev_cy;
 	double prev_angle;
 	int directions;
@@ -104,7 +105,6 @@ typedef struct {
     bool valid;
     bool idle;
     bool sleep;
-    bool trackerSleep;	
 	double speed;
 	double maxSpeed;	
     double idle_duration; // seconds
@@ -549,14 +549,18 @@ static void od_flush_callbacks(void) {
     g_main_context_invoke(NULL, od_dispatch_callbacks, NULL);
 }
 
-static cJSON* build_tracker_json(detection_cache_entry_t *entry, int timer, bool *should_publish) {
-    *should_publish = false;
+typedef enum { TRACKER_UPDATE, TRACKER_REPEAT, TRACKER_EXIT } tracker_event_t;
+
+static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, tracker_event_t event) {
+    if (!entry->valid || !entry->class_name[0] || entry->sleep ||
+        (event != TRACKER_EXIT && entry->class_ignored))
+        return;
     cJSON *obj = cJSON_CreateObject();
-    if (!obj || !entry || !entry->id) return NULL;
-    if (!entry->valid || !entry->class_name[0] ||
-        (entry->active && (entry->class_ignored || entry->trackerSleep))) {
+    if (!obj) return;
+    tracker_callback_data_t *cb_data = malloc(sizeof(*cb_data));
+    if (!cb_data) {
         cJSON_Delete(obj);
-        return NULL;
+        return;
     }
 
     cJSON_AddStringToObject(obj, "class", entry->class_name);
@@ -583,17 +587,13 @@ static cJSON* build_tracker_json(detection_cache_entry_t *entry, int timer, bool
     cJSON_AddNumberToObject(obj, "timestamp", entry->timestamp);
     cJSON_AddNumberToObject(obj, "previousTimestamp", entry->previousTimestamp);
     cJSON_AddNumberToObject(obj, "birth", entry->birthTime);
+    cJSON_AddNumberToObject(obj, "birthDwell", entry->birth_dwell);
     cJSON_AddNumberToObject(obj, "idle", entry->idle_duration);
     cJSON_AddNumberToObject(obj, "maxIdle", entry->max_idle_duration);
 	cJSON_AddNumberToObject(obj, "speed", entry->speed);
 	cJSON_AddNumberToObject(obj, "maxSpeed", entry->maxSpeed);
     cJSON_AddStringToObject(obj, "id", entry->id);
-    if( entry->sleep && !entry->trackerSleep) {
-        cJSON_AddBoolToObject(obj, "active", 0);
-        entry->trackerSleep = 1;
-    } else {
-        cJSON_AddBoolToObject(obj, "active", entry->active);
-    }
+    cJSON_AddBoolToObject(obj, "active", event != TRACKER_EXIT);
     for (size_t a = 0; a < entry->num_attributes; ++a) {
         if (strlen(entry->attributes[a].name) && strlen(entry->attributes[a].value)) {
             const char* aKey = entry->attributes[a].name;
@@ -638,10 +638,11 @@ static cJSON* build_tracker_json(detection_cache_entry_t *entry, int timer, bool
         }
     }
     entry->last_published_tracker = get_epoch_ms();
-    if( !timer )
+    if (event != TRACKER_REPEAT)
         entry->previousTimestamp = entry->timestamp;
-    *should_publish = true;
-    return obj;
+    cb_data->payload = obj;
+    cb_data->timer = event == TRACKER_REPEAT;
+    *trackers = g_list_prepend(*trackers, cb_data);
 }
 
 static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
@@ -652,13 +653,16 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
     g_hash_table_iter_init(&iter, cache);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
-        cJSON *obj = cJSON_CreateObject();
-        if (!obj || !entry || !entry->id) continue;
-        if (!entry->valid || !entry->class_name[0] ||
-            (entry->active && (entry->class_ignored || entry->sleep))) {
-            cJSON_Delete(obj);
-            continue;
+        if (!entry || !entry->valid || !entry->class_name[0] || entry->sleep) continue;
+        bool active = entry->active && !(config_max_idle && entry->idle_duration > config_max_idle);
+        if (active && entry->class_ignored) continue;
+        if (!active) {
+            // End this path before a later frame can reuse the id on wake.
+            queue_tracker(tracker_list, entry, TRACKER_EXIT);
+            entry->sleep = entry->active;
         }
+        cJSON *obj = cJSON_CreateObject();
+        if (!obj) continue;
         cJSON_AddStringToObject(obj, "class", entry->class_name);
         cJSON_AddNumberToObject(obj, "confidence", entry->confidence);
         cJSON_AddNumberToObject(obj, "maxConfidence", entry->max_confidence);
@@ -675,26 +679,7 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
         cJSON_AddNumberToObject(obj, "timestamp", entry->timestamp);
         cJSON_AddNumberToObject(obj, "idle", entry->idle_duration);
         cJSON_AddStringToObject(obj, "id", entry->id);
-        if( config_max_idle && entry->idle_duration > config_max_idle && entry->active ) {
-            cJSON_AddBoolToObject(obj, "active", 0);
-            entry->sleep = true;
-        } else {
-            cJSON_AddBoolToObject(obj, "active", entry->active);
-        }
-        if( entry->active == false ) {
-            // Collect tracker for callback later (outside mutex)
-            bool should_publish = false;
-            cJSON *tracker_json = build_tracker_json(entry, 0, &should_publish);
-            if (should_publish && tracker_json) {
-                tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                if (cb_data) {
-                    cb_data->payload = cJSON_Duplicate(tracker_json, 1);
-                    cb_data->timer = 0;
-                    *tracker_list = g_list_prepend(*tracker_list, cb_data);
-                }
-                cJSON_Delete(tracker_json);
-            }
-        }
+        cJSON_AddBoolToObject(obj, "active", active);
         for (size_t a = 0; a < entry->num_attributes; ++a) {
             if (strlen(entry->attributes[a].name) && strlen(entry->attributes[a].value)) {
                 const char* aKey = entry->attributes[a].name;
@@ -766,12 +751,15 @@ static od_attribute_t *clone_attributes(const vod_attribute_t *src, size_t num, 
 
 /* Vehicle subtype names and raw classes share the same user-facing label list. */
 static const char *detection_label(const vod_object_t *obj) {
+    const char *label = NiceName(obj->class_name);
+    // VOD retains attributes when the same id changes its primary class.
+    if (strcmp(label, "Vehicle") != 0) return label;
     for (size_t i = 0; obj->attributes && i < obj->num_attributes; ++i) {
         const vod_attribute_t *attr = &obj->attributes[i];
         if (attr->name && strcmp(attr->name, "vehicle_type") == 0 && attr->value && *attr->value)
             return NiceName(attr->value);
     }
-    return NiceName(obj->class_name);
+    return label;
 }
 
 void distinct_direction_change(detection_cache_entry_t *entry, int cx, int cy) {
@@ -905,7 +893,6 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
 			entry->speed = 0;
 			entry->maxSpeed = 0;
 			entry->sleep = false;
-            entry->trackerSleep = false;
             entry->idle_duration = 0.0f;
             entry->idle_start_time = now;
             entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
@@ -915,19 +902,8 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                 free_detection_cache_entry(entry);
                 continue;
             }
-			if (valid) {
-                bool should_publish = false;
-                cJSON *tracker_json = build_tracker_json(entry, 0, &should_publish);
-                if (should_publish && tracker_json) {
-                    tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                    if (cb_data) {
-                        cb_data->payload = cJSON_Duplicate(tracker_json, 1);
-                        cb_data->timer = 0;
-                        pending_tracker_callbacks = g_list_prepend(pending_tracker_callbacks, cb_data);
-                    }
-                    cJSON_Delete(tracker_json);
-                }
-            }
+            if (entry->active)
+                queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
             g_hash_table_insert(detectionCache, keycopy, entry);
 
         } else {
@@ -944,18 +920,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                     LOG_TRACE("%s: Object %s exited cutoff area (%d,%d) -> (%d,%d)\n", __func__,
                         entry->id, entry->cx, entry->cy, cx, cy);
                     // Publish death of current identity
-                    entry->active = false;
-                    bool co_should_publish = false;
-                    cJSON *death_json = build_tracker_json(entry, 0, &co_should_publish);
-                    if (co_should_publish && death_json) {
-                        tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                        if (cb_data) {
-                            cb_data->payload = cJSON_Duplicate(death_json, 1);
-                            cb_data->timer = 0;
-                            pending_tracker_callbacks = g_list_prepend(pending_tracker_callbacks, cb_data);
-                        }
-                        cJSON_Delete(death_json);
-                    }
+                    queue_tracker(&pending_tracker_callbacks, entry, TRACKER_EXIT);
                     // Reinitialize entry as a new object
                     entry->active = obj->active;
                     // The new segment keeps the lifetime passing score.
@@ -977,6 +942,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                     entry->dx = 0;
                     entry->dy = 0;
                     entry->birthTime = now;
+                    entry->birth_dwell = 0;
                     entry->timestamp = now;
                     entry->last_listed = now;
                     entry->previousTimestamp = now;
@@ -993,7 +959,6 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                     entry->idle_start_time = now;
                     entry->idle = false;
                     entry->sleep = false;
-                    entry->trackerSleep = false;
                     if (entry->attributes) {
                         free(entry->attributes);
                         entry->attributes = NULL;
@@ -1001,19 +966,8 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                     }
                     entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
                     // Publish birth tracker for new identity
-                    if (entry->valid) {
-                        co_should_publish = false;
-                        cJSON *birth_json = build_tracker_json(entry, 0, &co_should_publish);
-                        if (co_should_publish && birth_json) {
-                            tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                            if (cb_data) {
-                                cb_data->payload = cJSON_Duplicate(birth_json, 1);
-                                cb_data->timer = 0;
-                                pending_tracker_callbacks = g_list_prepend(pending_tracker_callbacks, cb_data);
-                            }
-                            cJSON_Delete(birth_json);
-                        }
-                    }
+                    if (entry->active)
+                        queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
                     continue;  // Skip normal update processing
                 }
             }
@@ -1042,14 +996,17 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                     entry->dx = 0;
                     entry->dy = 0;
                     entry->birthTime = now;
+                    entry->birth_dwell = 0;
                     entry->prev_cx = cx;
                     entry->prev_cy = cy;
                     entry->age = 0.0f;
                     entry->max_idle_duration = 0;
                     entry->distance = 0;
                     dist = 0;
+                } else if (entry->distance == 0) {
+                    // This move can precede scene admission and the first path callback.
+                    entry->birth_dwell = fmax(0.0, (now - entry->birthTime) / 1000.0);
                 }
-                entry->trackerSleep = false;
                 entry->distance += dist;
 				if( entry->age > 1)
 					entry->speed = floor( (entry->distance/entry->age) + 0.5);
@@ -1086,19 +1043,8 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             // timestamp and confidence with the distance and speed the move brought, so a path
             // gets every step and each point's dwell. It is built with the previous active, so a
             // frame that also ends the object sends the move, then build_detections_json its end.
-            if (moved) {
-                bool should_publish = false;
-                cJSON *tracker_json = build_tracker_json(entry, 0, &should_publish);
-                if (should_publish && tracker_json) {
-                    tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                    if (cb_data) {
-                        cb_data->payload = cJSON_Duplicate(tracker_json, 1);
-                        cb_data->timer = 0;
-                        pending_tracker_callbacks = g_list_prepend(pending_tracker_callbacks, cb_data);
-                    }
-                    cJSON_Delete(tracker_json);
-                }
-            }
+            if (moved && entry->active)
+                queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
             entry->active = obj->active;
         }
     }
@@ -1198,38 +1144,13 @@ gboolean update_trackers(gpointer user_data) {
         if (tracker_is_stale(entry, now)) {
             if( entry->valid && entry->active ) {
                 note_listed_repeat(entry, now);
-                entry->active = false;
-                bool should_publish = false;
-                cJSON *death_json = build_tracker_json(entry, 0, &should_publish);
-                if (should_publish && death_json) {
-                    tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                    if (cb_data) {
-                        cb_data->payload = cJSON_Duplicate(death_json, 1);
-                        cb_data->timer = 0;
-                        pending_callbacks = g_list_prepend(pending_callbacks, cb_data);
-                    }
-                    cJSON_Delete(death_json);
-                }
+                queue_tracker(&pending_callbacks, entry, TRACKER_EXIT);
             }
             g_hash_table_iter_remove(&iter);
             continue;
         }
-        if( entry->active == true && now - entry->last_published_tracker > 1500 ) {
-            // A maxIdle sleep's exit is no repeat: the object ends for consumers and a wake is
-            // a new birth, so it goes out as timer 0 and ends the path like any other exit
-            int timer = (entry->sleep && !entry->trackerSleep) ? 0 : 1;
-            bool should_publish = false;
-            cJSON *tracker_json = build_tracker_json(entry, timer, &should_publish);
-            if (should_publish && tracker_json) {
-                tracker_callback_data_t *cb_data = malloc(sizeof(tracker_callback_data_t));
-                if (cb_data) {
-                    cb_data->payload = cJSON_Duplicate(tracker_json, 1);
-                    cb_data->timer = timer;
-                    pending_callbacks = g_list_prepend(pending_callbacks, cb_data);
-                }
-                cJSON_Delete(tracker_json);
-            }
-        }
+        if (entry->active && now - entry->last_published_tracker > 1500)
+            queue_tracker(&pending_callbacks, entry, TRACKER_REPEAT);
     }
     od_queue_callbacks(NULL, pending_callbacks);
     g_mutex_unlock(&detection_mutex);
