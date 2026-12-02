@@ -85,6 +85,8 @@ typedef struct {
     char class_name[64];
     int confidence;
     int max_confidence; // highest confidence since the object passed the scene filter (valid)
+    int class_confidence; // highest eligible score for the current label in this segment
+    bool class_ignored;   // keep the last published class and score available for a terminal
     int x, y, w, h;
     int cx, cy;
     int bx, by;
@@ -194,9 +196,23 @@ static void note_listed_repeat(detection_cache_entry_t *entry, double now) {
 // the same threshold can tell from any message that the object passed. Only passing frames count, so a frame in an exclusion zone, outside the AOI
 // or the size limits does not raise it. Like valid, it is kept for as long as the entry is (a wake
 // from maxIdle, a cut-off rebirth) and starts over with a new entry.
-static void note_confidence(detection_cache_entry_t *entry, int confidence, bool frame_valid) {
+static void note_confidence(detection_cache_entry_t *entry, const char *label, int confidence,
+                            bool frame_valid, bool eligible) {
+    if (!label) {
+        entry->class_ignored = true;
+        return;
+    }
+    if (entry->class_ignored || strcmp(entry->class_name, label) != 0) {
+        snprintf(entry->class_name, sizeof(entry->class_name), "%s", label);
+        entry->class_confidence = 0;
+    }
+    entry->class_ignored = false;
+    entry->confidence = confidence;
     if (frame_valid && confidence > entry->max_confidence)
         entry->max_confidence = confidence;
+    // An admitted object can change class at a score below the scene threshold.
+    if (entry->valid && eligible && confidence > entry->class_confidence)
+        entry->class_confidence = confidence;
 }
 
 static int tracker_is_stale(const detection_cache_entry_t *entry, double now) {
@@ -537,17 +553,16 @@ static cJSON* build_tracker_json(detection_cache_entry_t *entry, int timer, bool
     *should_publish = false;
     cJSON *obj = cJSON_CreateObject();
     if (!obj || !entry || !entry->id) return NULL;
-    if( entry->active == true ) {
-        if (!entry->valid) { cJSON_Delete(obj); return NULL; }
-        if (entry->trackerSleep) { cJSON_Delete(obj); return NULL; }
+    if (!entry->valid || !entry->class_name[0] ||
+        (entry->active && (entry->class_ignored || entry->trackerSleep))) {
+        cJSON_Delete(obj);
+        return NULL;
     }
-    const char* label = NiceName(entry->class_name);
-    if (!label) { cJSON_Delete(obj); return NULL; }
-    if (ObjectDetection_Blacklisted(label)) { cJSON_Delete(obj); return NULL; }
 
-    cJSON_AddStringToObject(obj, "class", label);
+    cJSON_AddStringToObject(obj, "class", entry->class_name);
     cJSON_AddNumberToObject(obj, "confidence", entry->confidence);
     cJSON_AddNumberToObject(obj, "maxConfidence", entry->max_confidence);
+    cJSON_AddNumberToObject(obj, "classConfidence", entry->class_confidence);
     cJSON_AddNumberToObject(obj, "age", entry->age);
     cJSON_AddNumberToObject(obj, "distance", entry->distance/10);
     cJSON_AddNumberToObject(obj, "directions", entry->directions);
@@ -583,10 +598,6 @@ static cJSON* build_tracker_json(detection_cache_entry_t *entry, int timer, bool
         if (strlen(entry->attributes[a].name) && strlen(entry->attributes[a].value)) {
             const char* aKey = entry->attributes[a].name;
             const char* aValue = entry->attributes[a].value;
-            if( strcmp("vehicle_type",aKey) == 0 ) {
-                cJSON_ReplaceItemInObject(obj,"class",cJSON_CreateString(NiceName(aValue)));
-                aKey = 0; aValue = 0;
-            }
             if( aKey && strcmp("vehicle_color",aKey) == 0 ) {
                 cJSON_AddStringToObject(obj,"color",NiceName(aValue));
                 aKey = 0; aValue = 0;
@@ -643,12 +654,12 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
         detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
         cJSON *obj = cJSON_CreateObject();
         if (!obj || !entry || !entry->id) continue;
-        if (!entry->valid ) { cJSON_Delete(obj); continue; }
-        if( entry->active == true && entry->sleep) { cJSON_Delete(obj); continue; }
-        const char* label = NiceName(entry->class_name);
-        if (!label) { cJSON_Delete(obj); continue; }
-        if (ObjectDetection_Blacklisted(label)) { cJSON_Delete(obj); continue; }
-        cJSON_AddStringToObject(obj, "class", label);
+        if (!entry->valid || !entry->class_name[0] ||
+            (entry->active && (entry->class_ignored || entry->sleep))) {
+            cJSON_Delete(obj);
+            continue;
+        }
+        cJSON_AddStringToObject(obj, "class", entry->class_name);
         cJSON_AddNumberToObject(obj, "confidence", entry->confidence);
         cJSON_AddNumberToObject(obj, "maxConfidence", entry->max_confidence);
         cJSON_AddNumberToObject(obj, "age", entry->age);
@@ -688,10 +699,6 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
             if (strlen(entry->attributes[a].name) && strlen(entry->attributes[a].value)) {
                 const char* aKey = entry->attributes[a].name;
                 const char* aValue = entry->attributes[a].value;
-                if( strcmp("vehicle_type",aKey) == 0 ) {
-                    cJSON_ReplaceItemInObject(obj,"class",cJSON_CreateString(NiceName(aValue)));
-                    aKey = 0; aValue = 0;
-                }
                 if( aKey && strcmp("vehicle_color",aKey) == 0) {
                     cJSON_AddStringToObject(obj,"color",NiceName(aValue));
                     aKey = 0; aValue = 0;
@@ -739,18 +746,14 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
 }
 
 static od_attribute_t *clone_attributes(const vod_attribute_t *src, size_t num, size_t *out_num) {
-    if (!src || num == 0) {
-        if (out_num) *out_num = 0;
-        return NULL;
-    }
+    if (out_num) *out_num = 0;
+    if (!src || num == 0) return NULL;
     od_attribute_t *dst = calloc(num, sizeof(od_attribute_t));
-    if (!dst) {
-        if (out_num) *out_num = 0;
-        return NULL;
-    }
+    if (!dst) return NULL;
     for (size_t i = 0, j = 0; i < num; ++i) {
         if (!src[i].name || !src[i].value) continue;
         if (strlen(src[i].name) == 0 || strlen(src[i].value) == 0) continue;
+        if (strcmp(src[i].name, "vehicle_type") == 0) continue;  /* already represented by class */
         strncpy(dst[j].name, src[i].name, sizeof(dst[j].name) - 1);
         dst[j].name[sizeof(dst[j].name) - 1] = '\0';
         strncpy(dst[j].value, src[i].value, sizeof(dst[j].value) - 1);
@@ -761,30 +764,14 @@ static od_attribute_t *clone_attributes(const vod_attribute_t *src, size_t num, 
     return dst;
 }
 
-void
-Adjust_For_VehicleType(detection_cache_entry_t *entry) {
-    if (!entry || !entry->attributes || entry->num_attributes == 0)
-        return;
-
-    for (size_t i = 0; i < entry->num_attributes; ++i) {
-        if (strcmp(entry->attributes[i].name, "vehicle_type") == 0) {
-            // Set class_name to value, making sure to fit the buffer
-            strncpy(entry->class_name, entry->attributes[i].value, sizeof(entry->class_name) - 1);
-            entry->class_name[sizeof(entry->class_name) - 1] = '\0';
-
-            // Remove the attribute by shifting the others
-            for (size_t j = i; j + 1 < entry->num_attributes; ++j) {
-                entry->attributes[j] = entry->attributes[j + 1];
-            }
-            entry->num_attributes--;
-            // Optionally zero out the last slot
-            if (entry->num_attributes > 0) {
-                entry->attributes[entry->num_attributes].name[0] = '\0';
-                entry->attributes[entry->num_attributes].value[0] = '\0';
-            }
-            break; // Remove only the first "vehicle_type"
-        }
+/* Vehicle subtype names and raw classes share the same user-facing label list. */
+static const char *detection_label(const vod_object_t *obj) {
+    for (size_t i = 0; obj->attributes && i < obj->num_attributes; ++i) {
+        const vod_attribute_t *attr = &obj->attributes[i];
+        if (attr->name && strcmp(attr->name, "vehicle_type") == 0 && attr->value && *attr->value)
+            return NiceName(attr->value);
     }
+    return NiceName(obj->class_name);
 }
 
 void distinct_direction_change(detection_cache_entry_t *entry, int cx, int cy) {
@@ -854,24 +841,27 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             cx = rx + rw / 2;
             cy = ry + rh;
         }
-        bool valid = true;
-        if (obj->confidence < config_min_confidence) valid = false;
+        const char *effective_label = detection_label(obj);
+        /* Preserve raw-name filters from existing settings as well as the UI's published labels. */
+        if (ObjectDetection_Blacklisted(obj->class_name) || ObjectDetection_Blacklisted(effective_label))
+            effective_label = NULL;
+        bool eligible = effective_label != NULL;
         /* Polygon AOI: if defined, center must be inside */
-        if (valid && config_aoi_n >= 3 && !od_point_in_poly(cx, cy, config_aoi_pts, config_aoi_n))
-            valid = false;
+        if (eligible && config_aoi_n >= 3 && !od_point_in_poly(cx, cy, config_aoi_pts, config_aoi_n))
+            eligible = false;
         /* Exclusion zones: center must NOT be inside any active exclusion zone */
-        if (valid) {
+        if (eligible) {
             for (int ez = 0; ez < config_exclusion_count; ez++) {
                 if (od_point_in_poly(cx, cy, config_exclusions[ez].pts, config_exclusions[ez].n)) {
-                    valid = false;
+                    eligible = false;
                     break;
                 }
             }
         }
-        if (rw < 5 || rh < 5) valid = false;
-        if (ObjectDetection_Blacklisted(obj->class_name)) valid = false;
-        if (rw < config_min_width || rh < config_min_height) valid = false;
-        if (rw > config_max_width || rh > config_max_height) valid = false;
+        if (rw < 5 || rh < 5) eligible = false;
+        if (rw < config_min_width || rh < config_min_height) eligible = false;
+        if (rw > config_max_width || rh > config_max_height) eligible = false;
+        bool valid = eligible && obj->confidence >= config_min_confidence;
         detection_cache_entry_t *entry = (detection_cache_entry_t*)g_hash_table_lookup(detectionCache, obj->id);
         if (!entry) {
             entry = calloc(1, sizeof(detection_cache_entry_t));
@@ -885,9 +875,6 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             }
             strncpy(entry->id, obj->id, sizeof(entry->id)-1);
             entry->id[sizeof(entry->id) - 1] = '\0';
-            strncpy(entry->class_name, obj->class_name, sizeof(entry->class_name)-1);
-            entry->class_name[sizeof(entry->class_name) - 1] = '\0';
-            entry->confidence = obj->confidence;
             entry->x = rx;
             entry->y = ry;
             entry->w = rw;
@@ -913,7 +900,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             entry->age = 0.0f;
             entry->max_idle_duration = 0;
             entry->valid = valid;
-            note_confidence(entry, entry->confidence, valid);
+            note_confidence(entry, effective_label, obj->confidence, valid, eligible);
             entry->idle = false;
 			entry->speed = 0;
 			entry->maxSpeed = 0;
@@ -928,7 +915,6 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                 free_detection_cache_entry(entry);
                 continue;
             }
-			Adjust_For_VehicleType(entry);
 			if (valid) {
                 bool should_publish = false;
                 cJSON *tracker_json = build_tracker_json(entry, 0, &should_publish);
@@ -971,12 +957,11 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                         cJSON_Delete(death_json);
                     }
                     // Reinitialize entry as a new object
-                    strncpy(entry->class_name, obj->class_name, sizeof(entry->class_name)-1);
-                    entry->class_name[sizeof(entry->class_name) - 1] = '\0';
                     entry->active = obj->active;
-                    entry->confidence = obj->confidence;
-                    // The new identity keeps valid, and with it the highest confidence
-                    note_confidence(entry, entry->confidence, valid);
+                    // The new segment keeps the lifetime passing score.
+                    entry->class_name[0] = '\0';
+                    entry->class_confidence = 0;
+                    note_confidence(entry, effective_label, obj->confidence, valid, eligible);
                     entry->x = rx;
                     entry->y = ry;
                     entry->w = rw;
@@ -1015,7 +1000,6 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                         entry->num_attributes = 0;
                     }
                     entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
-                    Adjust_For_VehicleType(entry);
                     // Publish birth tracker for new identity
                     if (entry->valid) {
                         co_should_publish = false;
@@ -1047,6 +1031,8 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
 				distinct_direction_change(entry, cx, cy);
                 if( entry->sleep ) {
                     entry->sleep = false;
+                    entry->class_name[0] = '\0';
+                    entry->class_confidence = 0;
                     entry->bx = cx;
                     entry->by = cy;
                     entry->birth_box_x = rx;
@@ -1076,7 +1062,6 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                 entry->prev_cx = cx;
                 entry->prev_cy = cy;
             }
-            entry->confidence = obj->confidence;
             entry->timestamp = now;
             entry->last_listed = now;
             entry->x = rx;
@@ -1090,14 +1075,13 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             entry->age = round(10.0 * ((now - entry->birthTime) / 1000.0)) / 10.0;
             if( entry->valid == false && valid == true)
                 entry->valid = true;
-            note_confidence(entry, entry->confidence, valid);
+            note_confidence(entry, effective_label, obj->confidence, valid, eligible);
             if (entry->attributes) {
                 free(entry->attributes);
                 entry->attributes = NULL;
                 entry->num_attributes = 0;
             }
             entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
-			Adjust_For_VehicleType(entry);
             // A movement is published from the updated entry: this frame's position, box, dx/dy,
             // timestamp and confidence with the distance and speed the move brought, so a path
             // gets every step and each point's dwell. It is built with the previous active, so a

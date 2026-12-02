@@ -70,8 +70,7 @@ static int class_match(cJSON* a, cJSON* b) {
     return strcmp(clsA->valuestring, clsB->valuestring) == 0;
 }
 
-// How sure a path is of its current class: its confidence, or, on a path whose class changed,
-// classConfidence, the highest confidence since the change (see Path_Update_Class in main.c)
+// A merged path may omit its class-specific score when it equals the lifetime score.
 static int class_confidence(cJSON* path) {
     cJSON* item = cJSON_GetObjectItem(path, "classConfidence");
     if(!item) item = cJSON_GetObjectItem(path, "confidence");

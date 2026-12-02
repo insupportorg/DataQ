@@ -134,7 +134,7 @@ static void g_main_context_invoke(void *context, GSourceFunc function, gpointer 
 static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return NULL; }
 ''' + body + r'''
 
-typedef struct { char id[32]; int timer, active, confidence, max_confidence, cx; double birth, timestamp; } message_t;
+typedef struct { char id[32], label[64]; int timer, active, confidence, max_confidence, class_confidence, cx; double birth, timestamp; } message_t;
 static message_t messages[64];
 static int count = 0;
 static void capture(cJSON *tracker, int timer) {
@@ -142,6 +142,7 @@ static void capture(cJSON *tracker, int timer) {
     message_t *m = &messages[count++];
     m->timer = timer;
     strncpy(m->id, cJSON_GetObjectItem(tracker, "id")->valuestring, sizeof(m->id) - 1);
+    strncpy(m->label, cJSON_GetObjectItem(tracker, "class")->valuestring, sizeof(m->label) - 1);
     m->active = cJSON_IsTrue(cJSON_GetObjectItem(tracker, "active"));
     m->confidence = cJSON_GetObjectItem(tracker, "confidence")->valueint;
     cJSON *max = cJSON_GetObjectItem(tracker, "maxConfidence");
@@ -149,18 +150,35 @@ static void capture(cJSON *tracker, int timer) {
     m->birth = cJSON_GetObjectItem(tracker, "birth")->valuedouble;
     m->cx = cJSON_GetObjectItem(tracker, "cx")->valueint;
     m->timestamp = cJSON_GetObjectItem(tracker, "timestamp")->valuedouble;
+    cJSON *class_peak = cJSON_GetObjectItem(tracker, "classConfidence");
+    m->class_confidence = class_peak ? class_peak->valueint : -1;
     cJSON_Delete(tracker);
 }
 
-static void frame_at(double now, const char *id, float confidence, int x, int y, bool updated) {
+static void classified_frame_at(double now, const char *id, float confidence, int x, int y, bool updated,
+                                const char *class_name, char *vehicle_type) {
     vod_object_t object;
     memset(&object, 0, sizeof(object));
     strncpy(object.id, id, sizeof(object.id) - 1);
-    strncpy(object.class_name, "human", sizeof(object.class_name) - 1);
+    strncpy(object.class_name, class_name, sizeof(object.class_name) - 1);
+    vod_attribute_t subtype = { "vehicle_type", vehicle_type };
+    if (vehicle_type) {
+        object.attributes = &subtype;
+        object.num_attributes = 1;
+    }
     object.confidence = confidence;
     object.x = x; object.y = y; object.w = 50; object.h = 100;
     object.active = true;
     object.updated = updated;
+    fake_now = now;
+    VOD_Data(&object, 1, NULL);
+}
+static void frame_at(double now, const char *id, float confidence, int x, int y, bool updated) {
+    classified_frame_at(now, id, confidence, x, y, updated, "human", NULL);
+}
+static void end_at(double now, const char *id) {
+    vod_object_t object = {0};
+    strncpy(object.id, id, sizeof(object.id) - 1);
     fake_now = now;
     VOD_Data(&object, 1, NULL);
 }
@@ -209,6 +227,7 @@ int main(void) {
     CHECK(count == 1 && messages[0].max_confidence == 62);
     frame_at(t + 5250, "6", 97, 700, 400, true);    /* center 725: excluded */
     CHECK(count == 2 && messages[1].confidence == 97 && messages[1].max_confidence == 62);
+    CHECK(messages[1].class_confidence == 62);
     /* A movement reports the frame it moved in, with this frame's position and time */
     CHECK(messages[1].cx == 725 && messages[1].timestamp == t + 5250 && messages[1].timer == 0);
     frame_at(t + 5350, "6", 40, 400, 400, true);    /* moves back */
@@ -225,6 +244,46 @@ int main(void) {
     timer_at(t + 7000);
     for (int i = 0; i < count; i++) CHECK(strcmp(messages[i].id, "3") != 0);
 
+    /* The UI ignores published labels. A high score from an ignored subtype neither admits
+     * the track nor raises its peak, before or after a passing frame. */
+    configure("{\"confidence\":60,\"ignoreClass\":[\"Car\",\"Human\"]}");
+    classified_frame_at(t + 10000, "7", 98, 100, 400, true, "vehicle", "car");
+    classified_frame_at(t + 10200, "7", 45, 200, 400, true, "vehicle", "truck");
+    CHECK(count == 0);
+    classified_frame_at(t + 10400, "7", 65, 300, 400, true, "vehicle", "truck");
+    CHECK(count == 1 && strcmp(messages[0].label, "Truck") == 0 && messages[0].max_confidence == 65);
+    classified_frame_at(t + 10600, "7", 99, 400, 400, true, "vehicle", "car");
+    CHECK(count == 1);
+    classified_frame_at(t + 10800, "7", 62, 500, 400, true, "animal", NULL);
+    CHECK(count == 2 && strcmp(messages[1].label, "Animal") == 0 && messages[1].max_confidence == 65);
+    frame_at(t + 11000, "7", 95, 600, 400, true);    /* published label Human is ignored too */
+    CHECK(count == 2);
+    classified_frame_at(t + 11200, "7", 61, 700, 400, true, "animal", NULL);
+    CHECK(count == 3 && messages[2].max_confidence == 65);
+
+    /* A previously visible track still sends one exit if it ends while its latest label
+     * is ignored. A track that only ever had an ignored label sends nothing. */
+    for (int end_mode = 0; end_mode < 3; end_mode++) {
+        configure("{\"confidence\":60,\"ignoreClass\":[\"Human\"]}");
+        double s = t + 12000;
+        classified_frame_at(s, "7", 75, 100, 400, true, "animal", NULL);
+        frame_at(s + 200, "7", 99, 200, 400, true);
+        frame_at(s + 300, "8", 98, 200, 400, true);
+        timer_at(s + 2000);
+        CHECK(count == 1 && messages[0].active);
+        if (end_mode == 0) {
+            end_at(s + 2100, "7");
+            end_at(s + 2100, "8");
+        } else if (end_mode == 1) {
+            timer_at(s + 6000);
+        } else {
+            ObjectDetection_Reset();
+        }
+        CHECK(count == 2 && !messages[1].active && messages[1].timer == 0);
+        CHECK(strcmp(messages[1].id, "7") == 0 && strcmp(messages[1].label, "Animal") == 0);
+        CHECK(messages[1].confidence == 75 && messages[1].max_confidence == 75);
+    }
+
     /* A wake from maxIdle starts a new birth that keeps the pass */
     configure("{\"confidence\":60,\"maxIdle\":1}");
     const double w = t + 20000;
@@ -239,6 +298,7 @@ int main(void) {
     CHECK(count == 3 && messages[2].active);
     CHECK(messages[2].birth == w + 2100);
     CHECK(messages[2].confidence == 45 && messages[2].max_confidence == 70);
+    CHECK(messages[2].class_confidence == 45); /* class score starts over in this segment */
 
     /* A cut-off rebirth keeps the pass */
     configure("{\"confidence\":60,\"cutoff\":{\"active\":true,\"x1\":50,\"y1\":50,\"x2\":950,\"y2\":950}}");
@@ -251,6 +311,7 @@ int main(void) {
     CHECK(!messages[1].active && messages[1].birth == c);
     CHECK(messages[2].active && messages[2].birth == c + 100);
     CHECK(messages[2].confidence == 40 && messages[2].max_confidence == 70);
+    CHECK(messages[2].class_confidence == 40);
 
     /* A scene change ends every object once, and starts every object over */
     count = 0;
@@ -260,6 +321,31 @@ int main(void) {
     frame_at(c + 1000, "4", 40, 400, 400, true);
     timer_at(c + 3000);
     CHECK(count == 0);
+
+    /* The current class has its own passing score even if it changes before movement.
+     * A stationary peak reaches the exit although the last observation scored lower. */
+    configure("{\"confidence\":40}");
+    const double s = t + 60000;
+    classified_frame_at(s,       "7", 95, 100, 400, true, "vehicle", "car");
+    classified_frame_at(s + 100, "7", 55, 100, 400, true, "vehicle", "truck");
+    classified_frame_at(s + 200, "7", 48, 200, 400, true, "vehicle", "truck");
+    CHECK(count == 2 && strcmp(messages[1].label, "Truck") == 0);
+    CHECK(messages[1].class_confidence == 55 && messages[1].max_confidence == 95);
+    classified_frame_at(s + 300, "7", 93, 200, 400, true, "vehicle", "truck");
+    classified_frame_at(s + 400, "7", 47, 200, 400, true, "vehicle", "truck");
+    CHECK(count == 2);
+    ObjectDetection_Reset();
+    CHECK(count == 3 && !messages[2].active && messages[2].confidence == 47);
+    CHECK(messages[2].class_confidence == 93 && messages[2].max_confidence == 95);
+
+    /* Both new labels score below the admission threshold; their segments still
+     * need the actual class score to choose the more confident one. */
+    configure("{\"confidence\":80}");
+    classified_frame_at(s + 1000, "8", 95, 100, 400, true, "vehicle", "car");
+    classified_frame_at(s + 1100, "8", 45, 200, 400, true, "vehicle", "truck");
+    classified_frame_at(s + 1200, "8", 63, 300, 400, true, "vehicle", "bus");
+    CHECK(count == 3 && messages[1].class_confidence == 45 && messages[2].class_confidence == 63);
+    CHECK(messages[1].max_confidence == 95 && messages[2].max_confidence == 95);
 
     puts("PASS: tracker messages carry the confidence the object passed with, through repeats, wakes and rebirths.");
     return 0;

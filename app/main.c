@@ -120,12 +120,10 @@ static void Path_Add_Box(cJSON* pos, cJSON* tracker) {
 /* The highest confidence a tracker message shows for its object: maxConfidence, the highest
  * since the object passed the scene filter, or confidence from a message without it. */
 static int Path_Tracker_Confidence(cJSON* tracker) {
-    cJSON* item = cJSON_GetObjectItem(tracker, "confidence");
-    cJSON* max = cJSON_GetObjectItem(tracker, "maxConfidence");
-    int confidence = item ? item->valueint : 0;
-    if (max && max->valueint > confidence)
-        confidence = max->valueint;
-    return confidence;
+    cJSON* item = cJSON_GetObjectItem(tracker, "maxConfidence");
+    if (!item)
+        item = cJSON_GetObjectItem(tracker, "confidence");
+    return item ? item->valueint : 0;
 }
 
 /* A path's confidence is the highest during tracking, so a consumer filtering paths by the
@@ -139,30 +137,26 @@ static void Path_Raise_Confidence(cJSON* path, int confidence) {
         cJSON_SetNumberValue(item, confidence);
 }
 
-/* A path takes the latest class. Once the class changes, classConfidence holds the highest
- * confidence since, which Stitch.c compares to pick the class of a stitched path: the path's
- * confidence is its highest over the whole path and may belong to the earlier class. Internal,
- * like the points' t: Publish_Path strips it. */
-static void Path_Update_Class(cJSON* path, cJSON* tracker) {
-    cJSON* class = cJSON_GetObjectItem(tracker, "class");
-    if (!class || !class->valuestring) return;
-    cJSON* item = cJSON_GetObjectItem(tracker, "confidence");
-    int confidence = item ? item->valueint : 0;
+/* classConfidence comes from every observation of the segment, including stationary
+ * frames between path updates. Both tracker and path keep it internal to stitching. */
+static void Path_Update_Class(cJSON* path, cJSON* tracker, const char* label) {
     cJSON* pathClass = cJSON_GetObjectItem(path, "class");
-    cJSON* classConfidence = cJSON_GetObjectItem(path, "classConfidence");
-    if (pathClass && pathClass->valuestring && strcmp(pathClass->valuestring, class->valuestring) == 0) {
-        if (classConfidence && confidence > classConfidence->valueint)
-            cJSON_SetNumberValue(classConfidence, confidence);
-        return;
-    }
-    if (pathClass)
-        cJSON_ReplaceItemInObject(path, "class", cJSON_CreateString(class->valuestring));
-    else
-        cJSON_AddStringToObject(path, "class", class->valuestring);
-    if (classConfidence)
-        cJSON_SetNumberValue(classConfidence, confidence);
-    else
+    int changed = pathClass && strcmp(pathClass->valuestring, label) != 0;
+    if (!pathClass)
+        cJSON_AddStringToObject(path, "class", label);
+    else if (changed)
+        cJSON_SetValuestring(pathClass, label);
+
+    cJSON* peak = cJSON_GetObjectItem(tracker, "classConfidence");
+    cJSON* saved = cJSON_GetObjectItem(path, "classConfidence");
+    // Older messages only have individual scores after an observed class change.
+    if (!peak && !changed && !saved) return;
+    cJSON* item = peak ? peak : cJSON_GetObjectItem(tracker, "confidence");
+    int confidence = item ? item->valueint : 0;
+    if (!saved)
         cJSON_AddNumberToObject(path, "classConfidence", confidence);
+    else if (peak || changed || confidence > saved->valueint)
+        cJSON_SetNumberValue(saved, confidence);
 }
 
 cJSON* ProcessPaths(cJSON* tracker) {
@@ -205,7 +199,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
         // NEW PATH CREATION - First time seeing this tracker
         // ============================================================
         path = cJSON_CreateObject();
-        cJSON_AddStringToObject(path, "class", class);
+        Path_Update_Class(path, tracker, class);
         cJSON_AddNumberToObject(path, "confidence", confidence);
         cJSON_AddNumberToObject(path, "age", age);
         cJSON_AddNumberToObject(path, "distance", distance);
@@ -227,8 +221,9 @@ cJSON* ProcessPaths(cJSON* tracker) {
 
         double birthTime = cJSON_GetObjectItem(tracker, "birth") ?
                           cJSON_GetObjectItem(tracker, "birth")->valuedouble : currentTimestamp;
+        double birthDwell = fmax(0.0, (currentTimestamp - birthTime) / 1000.0);
         cJSON_AddNumberToObject(path, "timestamp", birthTime);
-        cJSON_AddNumberToObject(path, "dwell", 0);
+        cJSON_AddNumberToObject(path, "dwell", birthDwell);
         cJSON_AddStringToObject(path, "id", id);
 
         cJSON* face = cJSON_GetObjectItem(tracker, "face");
@@ -247,7 +242,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
         cJSON* pos1 = cJSON_CreateObject();
         cJSON_AddNumberToObject(pos1, "x", bxItem ? bxItem->valuedouble : 0);
         cJSON_AddNumberToObject(pos1, "y", byItem ? byItem->valuedouble : 0);
-        cJSON_AddNumberToObject(pos1, "d", 0);  // Will be updated on first tracker update
+        cJSON_AddNumberToObject(pos1, "d", birthDwell);
         cJSON_AddNumberToObject(pos1, "t", birthTime / 1000.0);  // Epoch seconds for stitch matching
         if (geo_success_birth) {
             cJSON_AddNumberToObject(pos1, "lat", round(blat * 1e6) / 1e6);
@@ -286,7 +281,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
         // ============================================================
         // UPDATE EXISTING PATH - Tracker still active
         // ============================================================
-        Path_Update_Class(path, tracker);
+        Path_Update_Class(path, tracker, class);
         Path_Raise_Confidence(path, confidence);
         cJSON_ReplaceItemInObject(path, "age", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "age"), 1));
         cJSON_ReplaceItemInObject(path, "distance", cJSON_Duplicate(cJSON_GetObjectItem(tracker, "distance"), 1));
@@ -386,6 +381,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
             // Ensures path properties match final tracker state
             cJSON_ReplaceItemInObject(path, "age", cJSON_CreateNumber(age));
             cJSON_ReplaceItemInObject(path, "distance", cJSON_CreateNumber(distance));
+            Path_Update_Class(path, tracker, class);
             Path_Raise_Confidence(path, confidence);
 
             // Update other final metadata
@@ -805,6 +801,7 @@ void Tracker_Data(cJSON *tracker, int timer) {
     if (publishPath && !timer && tracker)
 		Stitch_Path(ProcessPaths(tracker));
 
+    cJSON_DeleteItemFromObject(tracker, "classConfidence");
     cJSON_DeleteItemFromObject(tracker, "previousTimestamp");
     cJSON_DeleteItemFromObject(tracker, "maxIdle");
 

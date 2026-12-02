@@ -142,7 +142,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 | `id` | String | Unique tracking ID |
 | `class` | String | Detected class label |
 | `confidence` | Integer | Confidence 0–100 of the last accepted detection |
-| `maxConfidence` | Integer | Highest confidence of a frame that passed the scene filter, so at least the scene `confidence`. A frame outside the area of interest, in an exclusion zone or outside the size limits does not count. An object is published from its first passing frame on whatever its later confidence, and the passing frame itself is often not published, so a consumer applying the same threshold checks this field rather than `confidence`. Kept through a wake from `maxIdle` and a cut-off rebirth |
+| `maxConfidence` | Integer | Highest confidence of a frame that passed the scene’s confidence, area, size and class filters. The class filter uses the published label, including vehicle subtypes such as Car and Truck. Consumers can apply a confidence threshold to this field even when the object’s latest score has dropped. The peak survives a wake from `maxIdle` and a cut-off rebirth |
 | `x`, `y`, `w`, `h` | Integer | Bounding box in [0,1000] view space |
 | `cx`, `cy` | Integer | Center-of-gravity, per the scene `cog` setting: box center, bottom-center, or estimated feet (Ceiling / Fisheye (feet)) |
 | `age` | Float | Total seconds in scene |
@@ -198,7 +198,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 | Field | Type | Description |
 |---|---|---|
 | `class` | String | Detected class label |
-| `confidence` | Integer | Max confidence during tracking: the tracker's `maxConfidence`, so at least the scene `confidence`. It may have been scored under an earlier `class`. A stitched path has the higher of its segments'. With Allow Class Switch, a stitched path takes the `class` of the segment with the higher confidence in its class: its `confidence`, or, for a segment whose class changed, its highest confidence since the change |
+| `confidence` | Integer | The tracker’s `maxConfidence`, which may come from an earlier class. A stitched path carries the higher of its segments’ peaks. With Allow Class Switch enabled, each segment is scored for its final class using observations since its last class change, including frames before the first movement and while stationary. The label with the higher score is published |
 | `age` | Float | Total seconds in scene |
 | `distance` | Float | Percent of 2D view traversed (can exceed 100) |
 | `dx`, `dy` | Integer | Net x/y displacement (right/down = positive) |

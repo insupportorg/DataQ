@@ -33,10 +33,12 @@ static int stitch_allow_class_switch = 0;
 
 /* maxConfidence < 0: a message without it */
 static const char *tracker_class = "Human";
+static int tracker_class_confidence = -1;
 static cJSON* tracker(const char *id, double timestamp, int active, int cx, int confidence, int maxConfidence) {
     cJSON* obj = cJSON_CreateObject();
     cJSON_AddStringToObject(obj, "id", id);
     cJSON_AddStringToObject(obj, "class", tracker_class);
+    if (tracker_class_confidence >= 0) cJSON_AddNumberToObject(obj, "classConfidence", tracker_class_confidence);
     cJSON_AddNumberToObject(obj, "confidence", confidence);
     if (maxConfidence >= 0) cJSON_AddNumberToObject(obj, "maxConfidence", maxConfidence);
     cJSON_AddNumberToObject(obj, "age", 2);
@@ -119,6 +121,13 @@ int main(void) {
     CHECK(cached_confidence("7") == 65);
     CHECK(exit_confidence("7", 3000, 30, 80) == 80);
 
+    /* Once valid, a tracker can move into an exclusion zone and keep reporting raw scores. */
+    step("excluded", 1000, 10, 97, 62);
+    CHECK(cached_confidence("excluded") == 62);
+    step("excluded", 2000, 30, 98, 62);
+    CHECK(cached_confidence("excluded") == 62);
+    CHECK(exit_confidence("excluded", 3000, 99, 62) == 62);
+
     /* Without maxConfidence: the highest confidence seen, not the last */
     step("8", 1000, 10, 90, -1);
     step("8", 2000, 30, 60, -1);
@@ -177,6 +186,30 @@ int main(void) {
     cJSON_Delete(merged);
     cJSON_Delete(a);
     cJSON_Delete(b);
+    /* The first movement's peak (Truck 55) belongs to this class; the lifetime 95
+     * predates the movement and was scored as Car. Bus 80 wins the stitch. */
+    tracker_class = "Truck";
+    tracker_class_confidence = 55;
+    step("before-move", 2000, 10, 48, 95);
+    cJSON* moving = cJSON_GetObjectItem(PathCache, "before-move");
+    b = segment("Bus", 80, 100);
+    merged = merge_paths(moving, b);
+    CHECK(strcmp(class_of(merged), "Bus") == 0);
+    cJSON_Delete(merged);
+
+    /* A stationary peak may be first reported by the exit. It now beats Bus 80. */
+    tracker_class_confidence = 93;
+    cJSON* last = tracker("before-move", 3000, 0, 10, 47, 95);
+    moving = ProcessPaths(last);
+    CHECK(moving && class_confidence_of(moving) == 93);
+    merged = merge_paths(moving, b);
+    CHECK(strcmp(class_of(merged), "Truck") == 0);
+    cJSON_Delete(last);
+    cJSON_Delete(moving);
+    cJSON_Delete(merged);
+    cJSON_Delete(b);
+    tracker_class_confidence = -1;
+    tracker_class = "Human";
     stitch_allow_class_switch = 0;
 
     /* An exit finalizes the path whatever it reports, also distance and age 0 */

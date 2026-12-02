@@ -1,4 +1,4 @@
-"""Final path duration runs through the exit. python tests/test_path_exit.py"""
+"""Path durations cover birth through exit. python tests/test_path_exit.py"""
 from native_harness import APP, function, run
 
 source = (APP / "main.c").read_text(encoding="utf-8-sig")
@@ -65,9 +65,24 @@ int main(void) {
     CHECK(cJSON_GetObjectItem(path, "dwell")->valuedouble == 4);
     cJSON_Delete(path);
     cJSON_Delete(exit_tracker);
+
+    /* Born at 1 s, stays until 4 s, then moves twice before exiting at 5 s. */
+    step(4000, 1000, 1, 100);
+    step(4200, 4000, 1, 200);
+    exit_tracker = tracker(4200, 4200, 0, 200);
+    path = ProcessPaths(exit_tracker);
+    CHECK(path);
+    points = cJSON_GetObjectItem(path, "path");
+    CHECK(cJSON_GetArraySize(points) == 3);
+    CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 0), "d")->valuedouble == 3);
+    CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 1), "d")->valuedouble == 0.2);
+    CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 2), "d")->valuedouble == 0.8);
+    CHECK(cJSON_GetObjectItem(path, "dwell")->valuedouble == 3);
+    cJSON_Delete(path);
+    cJSON_Delete(exit_tracker);
     cJSON_Delete(PathCache);
 
-    puts("PASS: final path point covers the time until exit.");
+    puts("PASS: path point durations cover the first move and final exit.");
     return 0;
 }
 ''', sources=("cJSON.c",))
