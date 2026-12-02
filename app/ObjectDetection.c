@@ -86,7 +86,6 @@ typedef struct {
     int confidence;
     int max_confidence; // highest confidence since the object passed the scene filter (valid)
     int class_confidence; // highest eligible score for the current label in this segment
-    bool class_ignored;   // keep the last published class and score available for a terminal
     int x, y, w, h;
     int cx, cy;
     int bx, by;
@@ -199,14 +198,13 @@ static void note_listed_repeat(detection_cache_entry_t *entry, double now) {
 static void note_confidence(detection_cache_entry_t *entry, const char *label, int confidence,
                             bool frame_valid, bool eligible) {
     if (!label) {
-        entry->class_ignored = true;
+        entry->class_name[0] = '\0';
         return;
     }
-    if (entry->class_ignored || strcmp(entry->class_name, label) != 0) {
+    if (strcmp(entry->class_name, label) != 0) {
         snprintf(entry->class_name, sizeof(entry->class_name), "%s", label);
         entry->class_confidence = 0;
     }
-    entry->class_ignored = false;
     entry->confidence = confidence;
     if (frame_valid && confidence > entry->max_confidence)
         entry->max_confidence = confidence;
@@ -552,8 +550,7 @@ static void od_flush_callbacks(void) {
 typedef enum { TRACKER_UPDATE, TRACKER_REPEAT, TRACKER_EXIT } tracker_event_t;
 
 static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, tracker_event_t event) {
-    if (!entry->valid || !entry->class_name[0] || entry->sleep ||
-        (event != TRACKER_EXIT && entry->class_ignored))
+    if (!entry->valid || !entry->class_name[0] || entry->sleep)
         return;
     cJSON *obj = cJSON_CreateObject();
     if (!obj) return;
@@ -655,7 +652,6 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
         detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
         if (!entry || !entry->valid || !entry->class_name[0] || entry->sleep) continue;
         bool active = entry->active && !(config_max_idle && entry->idle_duration > config_max_idle);
-        if (active && entry->class_ignored) continue;
         if (!active) {
             // End this path before a later frame can reuse the id on wake.
             queue_tracker(tracker_list, entry, TRACKER_EXIT);
@@ -787,6 +783,39 @@ void distinct_direction_change(detection_cache_entry_t *entry, int cx, int cy) {
     entry->prev_angle = cur_angle;
 }
 
+static bool inside_cutoff(int cx, int cy) {
+    return cx >= config_cutoff_x1 && cx <= config_cutoff_x2 &&
+           cy >= config_cutoff_y1 && cy <= config_cutoff_y2;
+}
+
+// Admission and max_confidence belong to the VOD id. Movement and class scores
+// start over at each visible segment's birth.
+static void begin_segment(detection_cache_entry_t *entry, double now, int cx, int cy,
+                          int x, int y, int w, int h) {
+    entry->birthTime = now;
+    entry->previousTimestamp = now;
+    entry->birth_dwell = 0;
+    entry->bx = cx;
+    entry->by = cy;
+    entry->birth_box_x = x;
+    entry->birth_box_y = y;
+    entry->birth_box_w = w;
+    entry->birth_box_h = h;
+    entry->prev_cx = cx;
+    entry->prev_cy = cy;
+    entry->prev_angle = NAN;
+    entry->directions = 0;
+    entry->distance = 0;
+    entry->speed = 0;
+    entry->maxSpeed = 0;
+    entry->idle = false;
+    entry->sleep = false;
+    entry->idle_start_time = now;
+    entry->idle_duration = 0;
+    entry->max_idle_duration = 0;
+    entry->class_confidence = 0;
+}
+
 static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user_data) {
     g_mutex_lock(&detection_mutex);
     if (!detectionCache) {
@@ -851,202 +880,79 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
         if (rw > config_max_width || rh > config_max_height) eligible = false;
         bool valid = eligible && obj->confidence >= config_min_confidence;
         detection_cache_entry_t *entry = (detection_cache_entry_t*)g_hash_table_lookup(detectionCache, obj->id);
+        bool new_segment = !entry;
+        float dist = 0;
         if (!entry) {
-            entry = calloc(1, sizeof(detection_cache_entry_t));
+            entry = calloc(1, sizeof(*entry));
             if (!entry) {
                 LOG_WARN("Failed to allocate detection_cache_entry_t");
                 continue;
             }
-            if (!obj->id) {
+            snprintf(entry->id, sizeof(entry->id), "%s", obj->id);
+            char *keycopy = strdup(entry->id);
+            if (!keycopy) {
                 free(entry);
                 continue;
             }
-            strncpy(entry->id, obj->id, sizeof(entry->id)-1);
-            entry->id[sizeof(entry->id) - 1] = '\0';
-            entry->x = rx;
-            entry->y = ry;
-            entry->w = rw;
-            entry->h = rh;
-            entry->cx = cx;
-            entry->cy = cy;
-            entry->dx = 0;
-            entry->dy = 0;
-            entry->bx = cx;
-            entry->by = cy;
-            entry->birth_box_x = rx;
-            entry->birth_box_y = ry;
-            entry->birth_box_w = rw;
-            entry->birth_box_h = rh;
-            entry->birthTime = now;
-            entry->timestamp = now;
-            entry->last_listed = now;
-            entry->previousTimestamp = now;
+            g_hash_table_insert(detectionCache, keycopy, entry);
+        } else {
+            dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
+            bool left_cutoff = config_cutoff_active && entry->valid &&
+                               inside_cutoff(entry->cx, entry->cy) && !inside_cutoff(cx, cy);
+            // Close with the last visible observation before this frame changes the entry.
+            // An empty class suppresses repeats and any later exit while the id stays hidden.
+            if (left_cutoff || !effective_label)
+                queue_tracker(&pending_tracker_callbacks, entry, TRACKER_EXIT);
+            bool visible_again = entry->valid && !entry->class_name[0] && effective_label && !entry->sleep;
+            new_segment = left_cutoff || visible_again || (entry->sleep && dist >= IDLE_THRESHOLD_PCT);
+        }
+
+        bool moved = dist >= IDLE_THRESHOLD_PCT;
+        if (new_segment) {
+            begin_segment(entry, now, cx, cy, rx, ry, rw, rh);
+        } else if (moved) {
+            distinct_direction_change(entry, cx, cy);
+            if (entry->distance == 0)
+                entry->birth_dwell = fmax(0.0, (now - entry->birthTime) / 1000.0);
+            entry->distance += dist;
+            if (entry->age > 1)
+                entry->speed = floor((entry->distance / entry->age) + 0.5);
+            if (entry->speed > entry->maxSpeed)
+                entry->maxSpeed = entry->speed;
             entry->prev_cx = cx;
             entry->prev_cy = cy;
-			entry->prev_angle = NAN;
-			entry->directions = 0;
-            entry->age = 0.0f;
-            entry->max_idle_duration = 0;
-            entry->valid = valid;
-            note_confidence(entry, effective_label, obj->confidence, valid, eligible);
             entry->idle = false;
-			entry->speed = 0;
-			entry->maxSpeed = 0;
-			entry->sleep = false;
-            entry->idle_duration = 0.0f;
+            entry->idle_duration = 0;
             entry->idle_start_time = now;
-            entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
-            entry->active = obj->active;
-            char *keycopy = strdup(entry->id);
-            if (!keycopy) {
-                free_detection_cache_entry(entry);
-                continue;
-            }
-            if (entry->active)
-                queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
-            g_hash_table_insert(detectionCache, keycopy, entry);
-
         } else {
-            // Cut-off area guard: detect when an existing tracked object moves outside the
-            // defined cut-off boundary.  When the object's center exits the area, it is
-            // finalized ("lost").  If VOD later reuses the same ID (the object re-enters),
-            // it will be treated as a brand-new object with its own path.
-            if (config_cutoff_active && entry->valid) {
-                int inside_cutoff = (cx >= config_cutoff_x1 && cx <= config_cutoff_x2 &&
-                                     cy >= config_cutoff_y1 && cy <= config_cutoff_y2);
-                int was_inside = (entry->cx >= config_cutoff_x1 && entry->cx <= config_cutoff_x2 &&
-                                  entry->cy >= config_cutoff_y1 && entry->cy <= config_cutoff_y2);
-                if (was_inside && !inside_cutoff) {
-                    LOG_TRACE("%s: Object %s exited cutoff area (%d,%d) -> (%d,%d)\n", __func__,
-                        entry->id, entry->cx, entry->cy, cx, cy);
-                    // Publish death of current identity
-                    queue_tracker(&pending_tracker_callbacks, entry, TRACKER_EXIT);
-                    // Reinitialize entry as a new object
-                    entry->active = obj->active;
-                    // The new segment keeps the lifetime passing score.
-                    entry->class_name[0] = '\0';
-                    entry->class_confidence = 0;
-                    note_confidence(entry, effective_label, obj->confidence, valid, eligible);
-                    entry->x = rx;
-                    entry->y = ry;
-                    entry->w = rw;
-                    entry->h = rh;
-                    entry->cx = cx;
-                    entry->cy = cy;
-                    entry->bx = cx;
-                    entry->by = cy;
-                    entry->birth_box_x = rx;
-                    entry->birth_box_y = ry;
-                    entry->birth_box_w = rw;
-                    entry->birth_box_h = rh;
-                    entry->dx = 0;
-                    entry->dy = 0;
-                    entry->birthTime = now;
-                    entry->birth_dwell = 0;
-                    entry->timestamp = now;
-                    entry->last_listed = now;
-                    entry->previousTimestamp = now;
-                    entry->prev_cx = cx;
-                    entry->prev_cy = cy;
-                    entry->prev_angle = NAN;
-                    entry->directions = 0;
-                    entry->age = 0.0f;
-                    entry->distance = 0;
-                    entry->speed = 0;
-                    entry->maxSpeed = 0;
-                    entry->max_idle_duration = 0;
-                    entry->idle_duration = 0.0f;
-                    entry->idle_start_time = now;
-                    entry->idle = false;
-                    entry->sleep = false;
-                    if (entry->attributes) {
-                        free(entry->attributes);
-                        entry->attributes = NULL;
-                        entry->num_attributes = 0;
-                    }
-                    entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
-                    // Publish birth tracker for new identity
-                    if (entry->active)
-                        queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
-                    continue;  // Skip normal update processing
-                }
-            }
-            float dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
-            bool moved = false;
-            if (dist < IDLE_THRESHOLD_PCT) {
-                if (!entry->idle) {
-                    entry->idle = true;
-                    entry->idle_start_time = now;
-                }
-                entry->idle_duration = (now - entry->idle_start_time) / 1000.0f;
-                if( entry->idle_duration > entry->max_idle_duration )
-                    entry->max_idle_duration = floor((entry->idle_duration*10)+0.5) / 10.0;
-            } else {
-				distinct_direction_change(entry, cx, cy);
-                if( entry->sleep ) {
-                    entry->sleep = false;
-                    entry->class_name[0] = '\0';
-                    entry->class_confidence = 0;
-                    entry->bx = cx;
-                    entry->by = cy;
-                    entry->birth_box_x = rx;
-                    entry->birth_box_y = ry;
-                    entry->birth_box_w = rw;
-                    entry->birth_box_h = rh;
-                    entry->dx = 0;
-                    entry->dy = 0;
-                    entry->birthTime = now;
-                    entry->birth_dwell = 0;
-                    entry->prev_cx = cx;
-                    entry->prev_cy = cy;
-                    entry->age = 0.0f;
-                    entry->max_idle_duration = 0;
-                    entry->distance = 0;
-                    dist = 0;
-                } else if (entry->distance == 0) {
-                    // This move can precede scene admission and the first path callback.
-                    entry->birth_dwell = fmax(0.0, (now - entry->birthTime) / 1000.0);
-                }
-                entry->distance += dist;
-				if( entry->age > 1)
-					entry->speed = floor( (entry->distance/entry->age) + 0.5);
-				if( entry->speed > entry->maxSpeed )
-					entry->maxSpeed = entry->speed;
-                entry->idle = false;
-                moved = true;
-                entry->idle_duration = 0.0f;
+            if (!entry->idle) {
+                entry->idle = true;
                 entry->idle_start_time = now;
-                entry->prev_cx = cx;
-                entry->prev_cy = cy;
             }
-            entry->timestamp = now;
-            entry->last_listed = now;
-            entry->x = rx;
-            entry->y = ry;
-            entry->w = rw;
-            entry->h = rh;
-            entry->cx = cx;
-            entry->cy = cy;
-            entry->dx = cx - entry->bx;
-            entry->dy = cy - entry->by;
-            entry->age = round(10.0 * ((now - entry->birthTime) / 1000.0)) / 10.0;
-            if( entry->valid == false && valid == true)
-                entry->valid = true;
-            note_confidence(entry, effective_label, obj->confidence, valid, eligible);
-            if (entry->attributes) {
-                free(entry->attributes);
-                entry->attributes = NULL;
-                entry->num_attributes = 0;
-            }
-            entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
-            // A movement is published from the updated entry: this frame's position, box, dx/dy,
-            // timestamp and confidence with the distance and speed the move brought, so a path
-            // gets every step and each point's dwell. It is built with the previous active, so a
-            // frame that also ends the object sends the move, then build_detections_json its end.
-            if (moved && entry->active)
-                queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
-            entry->active = obj->active;
+            entry->idle_duration = (now - entry->idle_start_time) / 1000.0;
+            if (entry->idle_duration > entry->max_idle_duration)
+                entry->max_idle_duration = floor((entry->idle_duration * 10) + 0.5) / 10.0;
         }
+
+        entry->timestamp = now;
+        entry->last_listed = now;
+        entry->x = rx;
+        entry->y = ry;
+        entry->w = rw;
+        entry->h = rh;
+        entry->cx = cx;
+        entry->cy = cy;
+        entry->dx = cx - entry->bx;
+        entry->dy = cy - entry->by;
+        entry->age = round(10.0 * ((now - entry->birthTime) / 1000.0)) / 10.0;
+        entry->valid = entry->valid || valid;
+        note_confidence(entry, effective_label, obj->confidence, valid, eligible);
+        free(entry->attributes);
+        entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
+        // Deliver a final movement before build_detections_json queues the exit.
+        if (new_segment ? obj->active : moved && entry->active)
+            queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
+        entry->active = obj->active;
     }
 
     // Build detections JSON (this also collects more tracker callbacks)

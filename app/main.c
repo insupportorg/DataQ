@@ -180,10 +180,8 @@ cJSON* ProcessPaths(cJSON* tracker) {
     double distance = cJSON_GetObjectItem(tracker, "distance") ?
                       cJSON_GetObjectItem(tracker, "distance")->valuedouble : 0;
 
-    // A path starts, and is updated, once the object has a confidence and has aged and moved.
-    // An exit always finalizes the path, whatever it reports: a path left in PathCache would
-    // never be published.
-    if (active && (!confidence || !age || !distance)) return 0;
+    // Movement can precede the first nonzero rounded age. An exit always finalizes its path.
+    if (active && (!confidence || !distance)) return 0;
 
     // Get timestamps from tracker (passed from ObjectDetection.c)
     double currentTimestamp = cJSON_GetObjectItem(tracker, "timestamp") ?

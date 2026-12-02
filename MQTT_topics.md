@@ -110,6 +110,8 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 **Trigger:** At birth and on every significant movement, with that frame's position, and about every 1.5 s while the object stands still. Final message has `active: false`. With scene `maxIdle`, an object idle for longer also gets `active: false`, and when it moves again it is born again: new `birth`, `bx`/`by`, `age` and `distance`.  
 **Enable/disable:** `publish.tracker`
 
+A change to an ignored class sends one `active: false` update with the last visible class and position. If the class becomes visible again, a new segment starts on the same ID. Each segment starts with zero speed, peak speed and direction changes, and retains the ID's `maxConfidence`.
+
 ```jsonc
 {
   "id": "abc123",
@@ -167,6 +169,8 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 **Retained:** no  
 **Trigger:** When a tracked object leaves the scene, or idles for longer than the scene `maxIdle` (moving again starts a new path), if it has ≥ 3 sampled positions.  
 **Enable/disable:** `publish.path`
+
+A change to an ignored class also ends the current path. If tracking resumes, the next path begins at the first visible position after the gap.
 
 ```jsonc
 {

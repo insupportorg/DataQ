@@ -145,7 +145,11 @@ static double ACAP_DEVICE_Timestamp(void) { return fake_now; }
 static int GeoSpace_transform(int x, int y, double *lat, double *lon) { return 0; }
 ''' + paths + r'''
 
-typedef struct { char id[32], label[64]; int timer, active, confidence, max_confidence, class_confidence, cx; double birth, timestamp; } message_t;
+typedef struct {
+    char id[32], label[64];
+    int timer, active, confidence, max_confidence, class_confidence, cx, directions;
+    double birth, timestamp, speed, max_speed;
+} message_t;
 static message_t messages[64];
 static int count = 0;
 static void capture(cJSON *tracker, int timer) {
@@ -160,6 +164,9 @@ static void capture(cJSON *tracker, int timer) {
     m->max_confidence = max ? max->valueint : -1;
     m->birth = cJSON_GetObjectItem(tracker, "birth")->valuedouble;
     m->cx = cJSON_GetObjectItem(tracker, "cx")->valueint;
+    m->directions = cJSON_GetObjectItem(tracker, "directions")->valueint;
+    m->speed = cJSON_GetObjectItem(tracker, "speed")->valuedouble;
+    m->max_speed = cJSON_GetObjectItem(tracker, "maxSpeed")->valuedouble;
     m->timestamp = cJSON_GetObjectItem(tracker, "timestamp")->valuedouble;
     cJSON *class_peak = cJSON_GetObjectItem(tracker, "classConfidence");
     m->class_confidence = class_peak ? class_peak->valueint : -1;
@@ -273,25 +280,30 @@ int main(void) {
     classified_frame_at(t + 10400, "7", 65, 300, 400, true, "vehicle", "truck");
     CHECK(count == 1 && strcmp(messages[0].label, "Truck") == 0 && messages[0].max_confidence == 65);
     classified_frame_at(t + 10600, "7", 99, 400, 400, true, "vehicle", "car");
-    CHECK(count == 1);
+    CHECK(count == 2 && !messages[1].active && !messages[1].timer);
+    CHECK(strcmp(messages[1].label, "Truck") == 0 && messages[1].cx == 325);
     /* VOD retains vehicle_type on the id across raw class changes. */
     classified_frame_at(t + 10800, "7", 62, 500, 400, true, "animal", "car");
-    CHECK(count == 2 && strcmp(messages[1].label, "Animal") == 0 && messages[1].max_confidence == 65);
+    CHECK(count == 3 && messages[2].active && strcmp(messages[2].label, "Animal") == 0);
+    CHECK(messages[2].birth == t + 10800 && messages[2].max_confidence == 65);
     classified_frame_at(t + 11000, "7", 95, 600, 400, true, "human", "truck");
-    CHECK(count == 2);
-    classified_frame_at(t + 11200, "7", 61, 700, 400, true, "animal", NULL);
-    CHECK(count == 3 && messages[2].max_confidence == 65);
+    CHECK(count == 4 && !messages[3].active);
+    /* A stationary return below the admission threshold starts a visible segment immediately. */
+    classified_frame_at(t + 11200, "7", 51, 600, 400, true, "animal", NULL);
+    CHECK(count == 5 && messages[4].active && messages[4].max_confidence == 65);
+    CHECK(messages[4].birth == t + 11200 && messages[4].class_confidence == 51);
 
-    /* A previously visible track still sends one exit if it ends while its latest label
-     * is ignored. A track that only ever had an ignored label sends nothing. */
+    /* Hiding sends one exit. More ignored frames, repeats, and eventual removal send none. */
     for (int end_mode = 0; end_mode < 3; end_mode++) {
         configure("{\"confidence\":60,\"ignoreClass\":[\"Human\"]}");
         double s = t + 12000;
         classified_frame_at(s, "7", 75, 100, 400, true, "animal", NULL);
         frame_at(s + 200, "7", 99, 200, 400, true);
+        CHECK(count == 2 && !messages[1].active && messages[1].cx == 125);
+        frame_at(s + 250, "7", 99, 300, 400, true);
         frame_at(s + 300, "8", 98, 200, 400, true);
         timer_at(s + 2000);
-        CHECK(count == 1 && messages[0].active);
+        CHECK(count == 2 && messages[0].active);
         if (end_mode == 0) {
             end_at(s + 2100, "7");
             end_at(s + 2100, "8");
@@ -394,14 +406,17 @@ int main(void) {
     configure("{\"confidence\":60,\"maxIdle\":1}");
     const double r = t + 100000;
     frame_at(r,        "10", 70, 100, 400, true);
-    frame_at(r + 100,  "10", 70, 200, 400, true);
-    frame_at(r + 200,  "10", 70, 300, 400, true);
-    frame_at(r + 1250, "10", 0, 300, 400, false);
+    frame_at(r + 1100, "10", 70, 200, 400, true);
+    frame_at(r + 1200, "10", 70, 100, 400, true);
+    frame_at(r + 2250, "10", 0, 100, 400, false);
     CHECK(cJSON_GetArraySize(completed_paths) == 2);
-    frame_at(r + 1300, "10", 70, 400, 400, true);
-    frame_at(r + 1600, "10", 70, 500, 400, true);
-    frame_at(r + 1700, "10", 70, 600, 400, true);
-    frame_at(r + 2800, "10", 0, 600, 400, false);
+    CHECK(messages[3].max_speed > 0 && messages[3].directions == 1);
+    frame_at(r + 2300, "10", 70, 400, 400, true);
+    CHECK(messages[4].speed == 0 && messages[4].max_speed == 0 && messages[4].directions == 0);
+    frame_at(r + 2600, "10", 70, 300, 400, true);
+    CHECK(messages[5].directions == 0); /* the first move establishes the new heading */
+    frame_at(r + 2700, "10", 70, 200, 400, true);
+    frame_at(r + 3800, "10", 0, 200, 400, false);
     CHECK(cJSON_GetArraySize(completed_paths) == 3 && count == 8);
     timer_at(r + 4800);
     end_at(r + 4900, "10");
@@ -410,9 +425,41 @@ int main(void) {
         path = cJSON_GetArrayItem(completed_paths, i);
         points = cJSON_GetObjectItem(path, "path");
         CHECK(cJSON_GetArraySize(points) == 3);
-        CHECK(cJSON_GetObjectItem(path, "timestamp")->valuedouble == (i == 1 ? r : r + 1300));
-        CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 0), "d")->valuedouble == (i == 1 ? 0.1 : 0.3));
+        CHECK(cJSON_GetObjectItem(path, "timestamp")->valuedouble == (i == 1 ? r : r + 2300));
+        CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 0), "d")->valuedouble == (i == 1 ? 1.1 : 0.3));
     }
+    CHECK(cJSON_GetObjectItem(path, "maxSpeed")->valuedouble == 0);
+
+    /* Two moves at 30 fps produce a publishable three-point path even though the
+     * first movement's displayed age rounds to zero. */
+    configure("{\"confidence\":60,\"ignoreClass\":[\"Animal\"]}");
+    const double fast = r + 10000;
+    frame_at(fast,      "11", 70, 100, 400, true);
+    frame_at(fast + 33, "11", 70, 200, 400, true);
+    frame_at(fast + 66, "11", 70, 300, 400, true);
+    classified_frame_at(fast + 100, "11", 99, 500, 400, true, "animal", NULL);
+    CHECK(cJSON_GetArraySize(completed_paths) == 4);
+    points = cJSON_GetObjectItem(cJSON_GetArrayItem(completed_paths, 3), "path");
+    CHECK(cJSON_GetArraySize(points) == 3);
+    CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 1), "x")->valueint == 225);
+    CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(points, 1), "d")->valuedouble == 0.033);
+    CHECK(!cJSON_GetObjectItem(PathCache, "11"));
+
+    /* The same id's next path begins where it becomes visible again. */
+    for (int i = 1; i <= 30; i++) {
+        classified_frame_at(fast + i * 1000, "11", 99, 500, 400, true, "animal", NULL);
+        timer_at(fast + i * 1000);
+    }
+    CHECK(count == 4 && !messages[3].active);
+    frame_at(fast + 30100, "11", 50, 500, 400, true);
+    frame_at(fast + 30200, "11", 50, 600, 400, true);
+    frame_at(fast + 30300, "11", 50, 700, 400, true);
+    end_at(fast + 30400, "11");
+    CHECK(cJSON_GetArraySize(completed_paths) == 5);
+    path = cJSON_GetArrayItem(completed_paths, 4);
+    CHECK(cJSON_GetObjectItem(path, "timestamp")->valuedouble == fast + 30100);
+    CHECK(cJSON_GetObjectItem(path, "bx")->valueint == 525);
+    CHECK(cJSON_GetObjectItem(path, "confidence")->valueint == 70);
     cJSON_Delete(completed_paths);
     cJSON_Delete(PathCache);
 
