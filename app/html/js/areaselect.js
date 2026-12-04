@@ -58,6 +58,7 @@ class AreaSelector {
   }
 
   hideAreas() {
+    this._onMouseUp();
     this.show = false;
     this.redraw();
   }

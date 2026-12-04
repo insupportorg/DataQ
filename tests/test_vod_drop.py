@@ -36,10 +36,11 @@ run(r'''
 typedef struct sdk_class video_object_detection_subscriber_class_t;
 typedef struct sdk_subscriber video_object_detection_subscriber_t;
 static int vod_mutex;
+static bool vod_stopping;
 static int vod_predictions;
-static void pthread_mutex_lock(int* mutex) {}
-static void pthread_mutex_unlock(int* mutex) {}
-static double g_get_real_time(void) { return 100000000; }
+static void g_mutex_lock(int* mutex) {}
+static void g_mutex_unlock(int* mutex) {}
+static double g_get_monotonic_time(void) { return 100000000; }
 static const char* get_class_name(int id) { return "Human"; }
 static const char* get_attr_type_name(uint32_t id) { return "Color"; }
 static const char* get_attr_class_name(uint32_t type, uint32_t id) { return "Blue"; }
@@ -331,6 +332,9 @@ int main(void) {
     expect("57", true, true);
     first.id = 1;
 
+    vod_stopping = true;
+    frame(detections, 1, NULL, 0);
+    CHECK(observed_lens == 0 && observed_count == 0);
     reset_lenses(0);
     puts("PASS: missing-frame expiry, recovery, stationary detections, deletes, connects, same-scene ends, "
          "connects into uncached targets, per-object expiry, rejected repeats, untracked and prediction filtering, "

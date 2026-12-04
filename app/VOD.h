@@ -33,14 +33,15 @@ typedef struct {
 typedef void (*vod_callback_t)(int lens, const vod_object_t *objects, size_t num_objects, void *user_data);
 
 /**
- * Initialize the VOD object detection wrapper and subscribe to lenses 1..lenses.
+ * Initialize VOD and start a worker to subscribe to lenses 1..lenses.
  * @param cb         Callback to receive detected objects.
  * @param user_data  User pointer passed to callback.
  * @param lenses     The VOD_Lens_Capacity() that the lens settings were applied for.
  *                   Query it once: it can differ between calls (1 when the query fails).
- * @return 0 on success (at least lens 1 subscribed), negative on error.
+ * @param changed    Called on the main loop after subscription changes. Read VOD_Lenses for the active set.
+ * @return 0 when startup was scheduled, negative on initialization error.
  */
-int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses);
+int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses, void (*changed)(void));
 
 /**
  * Lenses the camera can run detection on at once (1..VOD_MAX_LENSES).

@@ -624,7 +624,7 @@ onReconnect(void* context, char* cause) {
     LOG("%s: Reconnected to MQTT broker.  %s\n",__func__, cause?cause:"Unknown");
 	ACAP_STATUS_SetString("mqtt","status","Connected");
 	ACAP_STATUS_SetBool("mqtt","connected",1);
-//    connectionCallback(MQTT_RECONNECTED);
+    connectionCallback(MQTT_RECONNECTED);
 	LOG_TRACE("%s: Exit\n",__func__);
 }
 

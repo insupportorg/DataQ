@@ -55,13 +55,24 @@ int publishOccupancy = 0;
 int publishStatus = 1;
 int publishGeospace = 0;
 int publishImage = 0;
-int mqttConnected = 0;
+enum { MQTT_OFFLINE, MQTT_ANNOUNCEMENT_PENDING, MQTT_ANNOUNCED };
+static gint mqttConnectionState;
+static unsigned connectionImageLenses; /* Main loop only, reset on each broker connection */
 static guint image_noon_timer_id = 0;
 int shouldReset = 0;
 
 /* ── Multi-area occupancy ─────────────────────────────────────────── */
 #define MAX_AREAS         32
 #define MAX_POLY_VERTICES 32
+
+typedef struct {
+    cJSON* last;
+    cJSON* pending;
+    double due;
+    cJSON* seen;
+    cJSON* acc_sum;          /* periodic publish */
+    int    acc_count;
+} OccupancyCounter;
 
 typedef struct {
     int    id;
@@ -71,31 +82,18 @@ typedef struct {
     int    polygon_count;
     int    poly_x[MAX_POLY_VERTICES];
     int    poly_y[MAX_POLY_VERTICES];
-    cJSON* last_published;   /* full counter last sent  { "Human":1, "Car":0, … } */
-    cJSON* pending_counter;  /* pending decrease (NULL = none)                     */
-    double decrease_due_at;  /* monotonic timestamp when pending fires              */
-    cJSON* seen_labels;      /* object: keys = labels ever counted >=1 for this area */
-    cJSON* acc_sum;          /* running label sums for periodic publish               */
-    int    acc_count;        /* number of detection-cycle samples accumulated         */
+    OccupancyCounter counter;
 } OccupancyArea;
 
 static OccupancyArea g_areas[MAX_AREAS];
 static int           g_area_count = 0;
 
 /* Whole-frame fallback state per lens (used for a lens with no areas) */
-typedef struct {
-    cJSON* last;
-    cJSON* pending;
-    double due;
-    cJSON* seen;
-    cJSON* acc_sum;          /* periodic publish */
-    int    acc_count;
-} OccupancyFallback;
-
-static OccupancyFallback g_fallback[LENS_MAX + 1];
+static OccupancyCounter g_fallback[LENS_MAX + 1];
 
 /* Periodic publish state */
 static guint   g_periodic_timer_id  = 0;
+static cJSON*  g_occ_options;  /* global options used for the current samples */
 static int     g_occ_periodic       = 0;     /* 0 = on_change, 1 = periodic */
 static int     g_occ_interval_sec   = 300;   /* default 5 min               */
 
@@ -1163,12 +1161,12 @@ static gboolean periodic_occupancy_cb(gpointer user_data) {
 
     for (int i = 0; i < g_area_count; i++) {
         OccupancyArea* a = &g_areas[i];
-        if (!a->active || a->acc_count <= 0) continue;
+        if (!a->active || a->counter.acc_count <= 0) continue;
 
         cJSON* avg  = cJSON_CreateObject();
         cJSON* item = NULL;
-        cJSON_ArrayForEach(item, a->acc_sum) {
-            double val = round(item->valuedouble / a->acc_count * 10.0) / 10.0;
+        cJSON_ArrayForEach(item, a->counter.acc_sum) {
+            double val = round(item->valuedouble / a->counter.acc_count * 10.0) / 10.0;
             cJSON_AddNumberToObject(avg, item->string, val);
         }
         publish_occupancy(a->name, avg, now, a->lens);
@@ -1182,13 +1180,13 @@ static gboolean periodic_occupancy_cb(gpointer user_data) {
         cJSON_Delete(entry);
         cJSON_Delete(avg);
 
-        cJSON_Delete(a->acc_sum);
-        a->acc_sum   = cJSON_CreateObject();
-        a->acc_count = 0;
+        cJSON_Delete(a->counter.acc_sum);
+        a->counter.acc_sum   = cJSON_CreateObject();
+        a->counter.acc_count = 0;
     }
 
     for (int lens = 1; lens <= LENS_MAX; lens++) {
-        OccupancyFallback* fb = &g_fallback[lens];
+        OccupancyCounter* fb = &g_fallback[lens];
         if (fb->acc_count <= 0 || !fb->acc_sum) continue;
 
         cJSON* avg  = cJSON_CreateObject();
@@ -1211,35 +1209,32 @@ static gboolean periodic_occupancy_cb(gpointer user_data) {
     return G_SOURCE_CONTINUE;
 }
 
-/*
- * Load / reload area definitions from settings into g_areas[].
- * Called at startup and whenever occupancy settings are saved.
- */
-static void Occupancy_Load_Areas(void) {
-    /* Free any existing per-area cJSON state */
-    for (int i = 0; i < g_area_count; i++) {
-        if (g_areas[i].last_published)  { cJSON_Delete(g_areas[i].last_published);  g_areas[i].last_published  = NULL; }
-        if (g_areas[i].pending_counter) { cJSON_Delete(g_areas[i].pending_counter); g_areas[i].pending_counter = NULL; }
-        if (g_areas[i].seen_labels)     { cJSON_Delete(g_areas[i].seen_labels);     g_areas[i].seen_labels     = NULL; }
-        if (g_areas[i].acc_sum)         { cJSON_Delete(g_areas[i].acc_sum);         g_areas[i].acc_sum         = NULL; }
-        g_areas[i].acc_count = 0;
-    }
-    g_area_count = 0;
-    /* Reset fallback state */
-    for (int lens = 1; lens <= LENS_MAX; lens++) {
-        OccupancyFallback* fb = &g_fallback[lens];
-        if (fb->seen)    { cJSON_Delete(fb->seen);    fb->seen    = NULL; }
-        if (fb->acc_sum) { cJSON_Delete(fb->acc_sum); fb->acc_sum = NULL; }
-        fb->acc_count = 0;
-    }
-    /* Cancel any existing periodic timer */
-    if (g_periodic_timer_id) { g_source_remove(g_periodic_timer_id); g_periodic_timer_id = 0; }
-    g_occ_periodic = 0;
+/* Keep the last published counts and their labels across reconfiguration so
+ * the next sample can still publish decreases to zero on the same topic. */
+static void occupancy_reset_window(OccupancyCounter* counter) {
+    cJSON_Delete(counter->pending);
+    counter->pending = NULL;
+    cJSON_Delete(counter->acc_sum);
+    counter->acc_sum = NULL;
+    counter->acc_count = 0;
+}
 
+/* Called under the settings lock at startup and after an occupancy edit. */
+static void Occupancy_Load_Areas(void) {
     cJSON* settings = ACAP_Get_Config("settings");
-    if (!settings) return;
     cJSON* occupancy = cJSON_GetObjectItem(settings, "occupancy");
-    if (!occupancy) return;
+    cJSON* options = cJSON_Duplicate(occupancy, 1);
+    cJSON_DeleteItemFromObject(options, "areas");
+    int options_changed = !cJSON_Compare(options, g_occ_options, 1);
+    cJSON_Delete(g_occ_options);
+    g_occ_options = options;
+
+    OccupancyArea old[MAX_AREAS];
+    int old_count = g_area_count;
+    memcpy(old, g_areas, old_count * sizeof(*old));
+    g_area_count = 0;
+    int previous_interval = g_occ_interval_sec;
+    g_occ_periodic = 0;
 
     /* Read publish mode before processing areas */
     {
@@ -1253,14 +1248,8 @@ static void Occupancy_Load_Areas(void) {
     }
 
     cJSON* areas = cJSON_GetObjectItem(occupancy, "areas");
-    if (!areas || !cJSON_IsArray(areas)) {
-        /* No areas — every lens counts its whole frame; possibly schedule periodic timer */
-        if (g_occ_periodic)
-            g_periodic_timer_id = g_timeout_add_seconds(g_occ_interval_sec, periodic_occupancy_cb, NULL);
-        return;
-    }
-
-    int n = cJSON_GetArraySize(areas);
+    unsigned area_lenses = 0;
+    int n = cJSON_IsArray(areas) ? cJSON_GetArraySize(areas) : 0;
     if (n > MAX_AREAS) n = MAX_AREAS;
 
     for (int i = 0; i < n; i++) {
@@ -1300,13 +1289,36 @@ static void Occupancy_Load_Areas(void) {
             }
             a->polygon_count = pn;
         }
-        a->acc_sum   = cJSON_CreateObject();
-        a->acc_count = 0;
+        area_lenses |= 1U << lens;
+        for (int j = 0; j < old_count; ++j) {
+            OccupancyArea* prior = &old[j];
+            if (prior->id != a->id || prior->lens != lens || strcmp(prior->name, a->name)) continue;
+            a->counter = prior->counter;
+            memset(&prior->counter, 0, sizeof(prior->counter));
+            if (options_changed || prior->polygon_count != a->polygon_count ||
+                memcmp(prior->poly_x, a->poly_x, sizeof(a->poly_x)) ||
+                memcmp(prior->poly_y, a->poly_y, sizeof(a->poly_y)))
+                occupancy_reset_window(&a->counter);
+            break;
+        }
         g_area_count++;
     }
+    for (int j = 0; j < old_count; ++j) {
+        OccupancyCounter* counter = &old[j].counter;
+        occupancy_reset_window(counter);
+        cJSON_Delete(counter->seen);
+        cJSON_Delete(counter->last);
+    }
+    for (int lens = 1; lens <= LENS_MAX; ++lens) {
+        if (options_changed || (area_lenses & (1U << lens)))
+            occupancy_reset_window(&g_fallback[lens]);
+    }
 
-    /* Schedule periodic publish timer if requested */
-    if (g_occ_periodic)
+    if (g_periodic_timer_id && (!g_occ_periodic || previous_interval != g_occ_interval_sec)) {
+        g_source_remove(g_periodic_timer_id);
+        g_periodic_timer_id = 0;
+    }
+    if (g_occ_periodic && !g_periodic_timer_id)
         g_periodic_timer_id = g_timeout_add_seconds(g_occ_interval_sec, periodic_occupancy_cb, NULL);
 
     LOG_TRACE("Occupancy: loaded %d active area(s), mode=%s, interval=%ds\n",
@@ -1378,19 +1390,20 @@ static void ProcessOccupancy(cJSON* list, int lens) {
                                            stationary, moving,
                                            ageThreshold, idleThreshold,
                                            a->poly_x, a->poly_y, a->polygon_count);
-            merge_with_seen(raw, &a->seen_labels);
+            merge_with_seen(raw, &a->counter.seen);
 
             if (g_occ_periodic) {
                 /* Accumulate raw sample for periodic averaging */
+                if (!a->counter.acc_sum) a->counter.acc_sum = cJSON_CreateObject();
                 cJSON* item = NULL;
                 cJSON_ArrayForEach(item, raw) {
-                    cJSON* existing = cJSON_GetObjectItem(a->acc_sum, item->string);
+                    cJSON* existing = cJSON_GetObjectItem(a->counter.acc_sum, item->string);
                     if (existing)
                         existing->valuedouble += item->valuedouble;
                     else
-                        cJSON_AddNumberToObject(a->acc_sum, item->string, item->valuedouble);
+                        cJSON_AddNumberToObject(a->counter.acc_sum, item->string, item->valuedouble);
                 }
-                a->acc_count++;
+                a->counter.acc_count++;
                 /* Keep status up to date with live raw counter for UI display */
                 char status_key[80];
                 snprintf(status_key, sizeof(status_key), "area_%d", a->id);
@@ -1402,9 +1415,9 @@ static void ProcessOccupancy(cJSON* list, int lens) {
                 cJSON_Delete(raw);
             } else {
                 cJSON* to_publish = apply_hold_down(raw, now, holdTime,
-                                                    &a->last_published,
-                                                    &a->pending_counter,
-                                                    &a->decrease_due_at);
+                                                    &a->counter.last,
+                                                    &a->counter.pending,
+                                                    &a->counter.due);
                 cJSON_Delete(raw);
                 if (to_publish) {
                     publish_occupancy(a->name, to_publish, now, lens);
@@ -1420,7 +1433,7 @@ static void ProcessOccupancy(cJSON* list, int lens) {
         }
     } else {
         /* ── Whole-frame fallback mode ── */
-        OccupancyFallback* fb = &g_fallback[lens];
+        OccupancyCounter* fb = &g_fallback[lens];
         char status_key[24];
         fallback_status_key(lens, status_key, sizeof(status_key));
         cJSON* raw = build_raw_counter(list, labels,
@@ -1694,16 +1707,23 @@ static void Capture_And_Publish_Lens_Image(int lens) {
     LOG("Lens %d image published to %s\n", lens, topic);
 }
 
-static void Capture_And_Publish_Image(void) {
+static void Capture_And_Publish_Image(gboolean only_new_lenses) {
     if (!publishImage) return;
-    for (int i = 0; i < Lens_Count(); i++)
-        Capture_And_Publish_Lens_Image(Lens_Number(i));
+    int count = Lens_Count();
+    for (int i = 0; i < MAX(1, count); ++i) {
+        int lens = count ? Lens_Number(i) : 1; /* video can work without analytics */
+        unsigned bit = 1U << lens;
+        if (!only_new_lenses || !(connectionImageLenses & bit)) {
+            Capture_And_Publish_Lens_Image(lens);
+            connectionImageLenses |= bit;
+        }
+    }
 }
 
 /* GLib idle callback — safe to call vdo_stream_get_buffer here */
 static gboolean Image_Idle_Capture(gpointer user_data) {
     (void)user_data;
-    Capture_And_Publish_Image();
+    Capture_And_Publish_Image(FALSE);
     return G_SOURCE_REMOVE;
 }
 
@@ -1753,6 +1773,62 @@ static gboolean MQTT_Publish_Device_Status(gpointer user_data) {
     return G_SOURCE_CONTINUE;
 }
 
+/* Connection announcements and subscription changes are serialized on the main loop. */
+static void Publish_Connected(void) {
+    char topic[64];
+    cJSON* message;
+    snprintf(topic, sizeof(topic), "connect/%s", ACAP_DEVICE_Prop("serial"));
+    message = cJSON_CreateObject();
+    cJSON_AddTrueToObject(message, "connected");
+    cJSON_AddStringToObject(message, "model", ACAP_DEVICE_Prop("model"));
+    cJSON_AddStringToObject(message, "address", ACAP_DEVICE_Prop("IPv4"));
+    cJSON_AddNumberToObject(message, "lenses", Lens_Count());
+    cJSON *labels = ObjectDetection_Labels();
+    if (labels)
+        cJSON_AddItemToObject(message, "labels", labels);
+    MQTT_Publish_JSON(topic, message, 0, 1);
+    cJSON_Delete(message);
+}
+
+/* Startup can discover more lenses after the broker connects. Capture each
+ * lens once for that connection, even if a watchdog recovery re-adds it. */
+static gboolean Capture_Connection_Images(gpointer unused) {
+    if (g_atomic_int_get(&mqttConnectionState) == MQTT_ANNOUNCED)
+        Capture_And_Publish_Image(TRUE);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean MQTT_Connected_On_Main(gpointer unused) {
+    if (!g_atomic_int_compare_and_exchange(&mqttConnectionState, MQTT_ANNOUNCEMENT_PENDING, MQTT_ANNOUNCED))
+        return G_SOURCE_REMOVE;
+    connectionImageLenses = 0;
+    Publish_Connected();
+    MQTT_Publish_Device_Status(NULL);
+    if (publishImage) {
+        g_idle_add(Capture_Connection_Images, NULL);
+        Schedule_Noon_Image();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void Detection_Subscriptions_Changed(void) {
+    int lenses[LENS_MAX];
+    int count = VOD_Lenses(lenses, LENS_MAX);
+    unsigned previous = 0, current = 0;
+    for (int i = 0; i < Lens_Count(); ++i)
+        previous |= 1U << Lens_Number(i);
+    for (int i = 0; i < count; ++i)
+        current |= 1U << lenses[i];
+    Lens_Set_Active(lenses, count);
+    ACAP_STATUS_SetBool("objectdetection", "connected", count > 0);
+    ACAP_STATUS_SetString("objectdetection", "status", count ? "OK" : "Object detection is not available");
+    if (current != previous && g_atomic_int_get(&mqttConnectionState) == MQTT_ANNOUNCED) {
+        Publish_Connected();
+        if (publishImage && (current & ~connectionImageLenses))
+            g_idle_add(Capture_Connection_Images, NULL);
+    }
+}
+
 void Main_MQTT_Status(int state) {
     char topic[64];
     cJSON* message = 0;
@@ -1765,33 +1841,12 @@ void Main_MQTT_Status(int state) {
             LOG("%s: Connecting\n", __func__);
             break;
         case MQTT_CONNECTED:
-            LOG("%s: Connected\n", __func__);
-            mqttConnected = 1;
-            snprintf(topic, sizeof(topic), "connect/%s", ACAP_DEVICE_Prop("serial"));
-            message = cJSON_CreateObject();
-            cJSON_AddTrueToObject(message, "connected");
-            cJSON_AddStringToObject(message, "model", ACAP_DEVICE_Prop("model"));
-            cJSON_AddStringToObject(message, "address", ACAP_DEVICE_Prop("IPv4"));
-            cJSON_AddNumberToObject(message, "lenses", Lens_Count());
-            {
-                cJSON *labels = ObjectDetection_Labels();
-                if (labels) {
-                    LOG("MQTT connect: adding %d labels to connect message\n", cJSON_GetArraySize(labels));
-                    cJSON_AddItemToObject(message, "labels", labels);
-                } else {
-                    LOG_WARN("MQTT connect: ObjectDetection_Labels() returned NULL\n");
-                }
-            }
-            MQTT_Publish_JSON(topic, message, 0, 1);
-            cJSON_Delete(message);
-            MQTT_Publish_Device_Status(0);
-            if (publishImage) {
-                g_idle_add(Image_Idle_Capture, NULL);
-                Schedule_Noon_Image();
-            }
+        case MQTT_RECONNECTED:
+            if (g_atomic_int_compare_and_exchange(&mqttConnectionState, MQTT_OFFLINE, MQTT_ANNOUNCEMENT_PENDING))
+                g_main_context_invoke(NULL, MQTT_Connected_On_Main, NULL);
             break;
         case MQTT_DISCONNECTING:
-            mqttConnected = 0;
+            g_atomic_int_set(&mqttConnectionState, MQTT_OFFLINE);
             snprintf(topic, sizeof(topic), "connect/%s", ACAP_DEVICE_Prop("serial"));
             message = cJSON_CreateObject();
             cJSON_AddFalseToObject(message, "connected");
@@ -1799,13 +1854,10 @@ void Main_MQTT_Status(int state) {
             MQTT_Publish_JSON(topic, message, 0, 1);
             cJSON_Delete(message);
             break;
-        case MQTT_RECONNECTED:
-            LOG("%s: Reconnected\n", __func__);
-            mqttConnected = 1;
-            break;
+        case MQTT_RECONNECTING:
         case MQTT_DISCONNECTED:
             LOG("%s: Disconnect\n", __func__);
-            mqttConnected = 0;
+            g_atomic_int_set(&mqttConnectionState, MQTT_OFFLINE);
             break;
     }
 }
@@ -1948,19 +2000,19 @@ void Settings_Updated_Callback(const char* service, cJSON* data) {
         publishStatus = cJSON_IsTrue(cJSON_GetObjectItem(data, "status"));
         publishGeospace = cJSON_IsTrue(cJSON_GetObjectItem(data, "geospace"));
         publishAnomaly = cJSON_IsTrue(cJSON_GetObjectItem(data, "anomaly"));
-        int newImage = cJSON_IsTrue(cJSON_GetObjectItem(data, "image"));
-        if (newImage && !publishImage && mqttConnected) {
+        int previouslyPublishingImage = publishImage;
+        publishImage = cJSON_IsTrue(cJSON_GetObjectItem(data, "image"));
+        if (publishImage && !previouslyPublishingImage && g_atomic_int_get(&mqttConnectionState) == MQTT_ANNOUNCED) {
             /* User just enabled image publishing — send one immediately */
             g_idle_add(Image_Idle_Capture, NULL);
             Schedule_Noon_Image();
-        } else if (!newImage && publishImage) {
+        } else if (!publishImage && previouslyPublishingImage) {
             /* Disabled — cancel noon timer */
             if (image_noon_timer_id) {
                 g_source_remove(image_noon_timer_id);
                 image_noon_timer_id = 0;
             }
         }
-        publishImage = newImage;
     }
 
     /* scene, stitch, markers, matrix (lens 1) and lenses (lens 2..N): Lens.c
@@ -2071,24 +2123,11 @@ int main(void) {
     int lensCapacity = VOD_Lens_Capacity();
     Lens_Init(lensCapacity);
 
-    if (ObjectDetection_Init(Detections_Data, Tracker_Data, lensCapacity)) {
-        int lenses[LENS_MAX];
-        Lens_Set_Active(lenses, VOD_Lenses(lenses, LENS_MAX));
-        ACAP_STATUS_SetBool("objectdetection", "connected", 1);
-        ACAP_STATUS_SetString("objectdetection", "status", "OK");
-        cJSON* initLabels = ObjectDetection_Labels();
-        if (initLabels) {
-            LOG("Labels from ObjectDetection_Init: %d entries\n", cJSON_GetArraySize(initLabels));
-            ACAP_STATUS_SetObject("detections", "labels", initLabels);
-            cJSON_Delete(initLabels);
-        } else {
-            LOG_WARN("ObjectDetection_Labels() returned NULL after init\n");
-        }
-    } else {
-        Lens_Set_Active(NULL, 0);
-        ACAP_STATUS_SetBool("objectdetection", "connected", 0);
-        ACAP_STATUS_SetString("objectdetection", "status", "Object detection is not available");
-    }
+    Lens_Set_Active(NULL, 0);
+    ACAP_STATUS_SetBool("objectdetection", "connected", 0);
+    ACAP_STATUS_SetString("objectdetection", "status", "Starting object detection");
+    if (!ObjectDetection_Init(Detections_Data, Tracker_Data, lensCapacity, Detection_Subscriptions_Changed))
+        Detection_Subscriptions_Changed();
 
     GeoSpace_Init();
     ACAP_Settings_Lock();
@@ -2114,6 +2153,7 @@ int main(void) {
 
     LOG("Terminating and cleaning up %s\n", APP_PACKAGE);
     Main_MQTT_Status(MQTT_DISCONNECTING);
+    VOD_Shutdown();
     MQTT_Cleanup();
     ACAP_Cleanup();
     g_main_context_release(NULL);

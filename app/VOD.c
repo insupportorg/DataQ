@@ -7,7 +7,6 @@
 #include <ctype.h>
 #include <stdbool.h>
 #include <glib.h>
-#include <pthread.h>
 #include <syslog.h>
 #include "cJSON.h"
 
@@ -21,7 +20,10 @@ int vod_predictions = 0;
 
 
 // Watchdog settings (the per-lens state lives in vod_channel_t)
-static guint watchdog_timer_id = 0;
+static GThread *subscription_thread;
+static GCond subscription_wakeup;
+static bool vod_stopping;
+static void (*subscriptions_changed)(void);
 static const double DETECTION_TIMEOUT_SECONDS = 300.0;
 static const int MAX_CONSECUTIVE_TIMEOUTS = 2;
 
@@ -78,14 +80,14 @@ typedef struct {
     object_map_entry_t *object_map;
     double last_detection_time;     // Watchdog
     int consecutive_timeouts;
-    bool recovery_in_progress;
+    bool online;
 } vod_channel_t;
 
 
 static vod_internal_ctx_t g_ctx = {0};
 static vod_channel_t g_ch[VOD_MAX_LENSES];  // Indexed by lens - 1
 static int g_lens_count = 0;                // Lenses the camera runs detection on; more than one encodes the lens in ids
-static pthread_mutex_t vod_mutex = PTHREAD_MUTEX_INITIALIZER;
+static GMutex vod_mutex;
 
 
 // Lens N is VOD channel N-1 (VAPIX camera=N, VDO channel N). Keep the mapping here.
@@ -250,111 +252,80 @@ static void transform_bbox(float left, float top, float right, float bottom, int
 }
 
 
-// --- VOD Recovery Function ---
-// Note: This function should be called with vod_mutex held
-static int vod_recover_subscription(vod_channel_t *ch) {
-    LOG_WARN("VOD: Attempting to recover lens %d subscription...", ch->lens);
-
-    if (ch->recovery_in_progress) {
-        LOG_WARN("VOD: Recovery already in progress, skipping");
-        return -1;
+/* The subscription worker is the sole owner of SDK subscribe/unsubscribe calls.
+ * SDK callbacks and the main loop can keep processing other lenses meanwhile. */
+static bool vod_wait_for_stop(gint64 delay_us) {
+    g_mutex_lock(&vod_mutex);
+    if (delay_us > 0) {
+        gint64 deadline = g_get_monotonic_time() + delay_us;
+        while (!vod_stopping && g_cond_wait_until(&subscription_wakeup, &vod_mutex, deadline)) {}
     }
-
-    ch->recovery_in_progress = true;
-    video_object_detection_subscriber_t *subscriber = ch->subscriber;
-
-    // Step 1: Unsubscribe
-    if (subscriber) {
-        LOG("VOD: Unsubscribing...");
-        // Unlock mutex during blocking operations
-        pthread_mutex_unlock(&vod_mutex);
-        int ret = video_object_detection_subscriber_unsubscribe(subscriber);
-        if (ret != VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS) {
-            LOG_WARN("VOD: Unsubscribe failed with error %d", ret);
-        }
-
-        // Small delay to let service clean up
-        g_usleep(500000);  // 500ms
-        pthread_mutex_lock(&vod_mutex);
-    }
-
-    // Step 2: Re-subscribe
-    if (subscriber) {
-        LOG("VOD: Re-subscribing...");
-        // Unlock mutex during blocking operations
-        pthread_mutex_unlock(&vod_mutex);
-        int ret = video_object_detection_subscriber_subscribe(subscriber);
-        pthread_mutex_lock(&vod_mutex);
-
-        if (ret == VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS) {
-            LOG("VOD: Lens %d subscription recovered successfully", ch->lens);
-            ch->last_detection_time = g_get_real_time() / 1000000.0;
-            ch->consecutive_timeouts = 0;
-            ch->recovery_in_progress = false;
-            return 0;
-        } else {
-            LOG_WARN("VOD: Re-subscribe failed with error %d", ret);
-            ch->recovery_in_progress = false;
-            return ret;
-        }
-    }
-
-    ch->recovery_in_progress = false;
-    return -1;
+    bool stop = vod_stopping;
+    g_mutex_unlock(&vod_mutex);
+    return stop;
 }
 
+static gboolean vod_report_subscriptions(gpointer unused) {
+    if (subscriptions_changed)
+        subscriptions_changed();
+    return G_SOURCE_REMOVE;
+}
 
-// --- Watchdog Timer Callback ---
-static gboolean vod_watchdog_timer(gpointer user_data) {
-    pthread_mutex_lock(&vod_mutex);
-
-    double now = g_get_real_time() / 1000000.0;
-
-    for (int i = 0; i < VOD_MAX_LENSES; ++i) {
-        vod_channel_t *ch = &g_ch[i];
-        if (!ch->lens || !ch->subscriber) continue;
-        if (ch->last_detection_time <= 0 || ch->recovery_in_progress) continue;
-        double elapsed = now - ch->last_detection_time;
-
-        if (elapsed > DETECTION_TIMEOUT_SECONDS) {
-            ch->consecutive_timeouts++;
-
-            LOG_WARN("VOD: No detection data received on lens %d for %.1f seconds (timeout #%d/%d)",
-                     ch->lens, elapsed, ch->consecutive_timeouts, MAX_CONSECUTIVE_TIMEOUTS);
-
-            if (ch->consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
-                LOG_WARN("VOD: Maximum consecutive timeouts reached, triggering recovery");
-
-                // Attempt recovery
-                int ret = vod_recover_subscription(ch);
-                if (ret != 0) {
-                    LOG_WARN("VOD: Recovery failed, will retry on next timeout");
-                } else {
-                    ch->consecutive_timeouts = 0;
-                }
-            }
-        } else {
-            // Data received, reset timeout counter
-            if (ch->consecutive_timeouts > 0) {
-                LOG("VOD: Data flow resumed on lens %d, resetting timeout counter", ch->lens);
-                ch->consecutive_timeouts = 0;
-            }
+static void vod_recover_subscription(vod_channel_t *ch) {
+    if (ch->online) {
+        if (video_object_detection_subscriber_unsubscribe(ch->subscriber) != VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS) {
+            LOG_WARN("VOD: Failed to unsubscribe lens %d; will retry", ch->lens);
+            return;
         }
+        g_mutex_lock(&vod_mutex);
+        ch->online = false;
+        g_mutex_unlock(&vod_mutex);
+        g_main_context_invoke(NULL, vod_report_subscriptions, NULL);
+        if (vod_wait_for_stop(500000)) return;
     }
 
-    pthread_mutex_unlock(&vod_mutex);
-    return G_SOURCE_CONTINUE;
+    if (video_object_detection_subscriber_subscribe(ch->subscriber) != VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS) {
+        LOG_WARN("VOD: Failed to re-subscribe lens %d; will retry", ch->lens);
+        return;
+    }
+    g_mutex_lock(&vod_mutex);
+    ch->online = true;
+    ch->last_detection_time = g_get_monotonic_time() / 1000000.0;
+    ch->consecutive_timeouts = 0;
+    g_mutex_unlock(&vod_mutex);
+    g_main_context_invoke(NULL, vod_report_subscriptions, NULL);
+    LOG("VOD: Recovered lens %d", ch->lens);
+}
+
+static void vod_check_subscriptions(void) {
+    for (int i = 0; i < g_lens_count && !vod_wait_for_stop(0); ++i) {
+        vod_channel_t *ch = &g_ch[i];
+        if (!ch->subscriber) continue;
+        g_mutex_lock(&vod_mutex);
+        double elapsed = g_get_monotonic_time() / 1000000.0 - ch->last_detection_time;
+        if (elapsed > DETECTION_TIMEOUT_SECONDS)
+            ch->consecutive_timeouts++;
+        else
+            ch->consecutive_timeouts = 0;
+        bool recover = !ch->online || ch->consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS;
+        g_mutex_unlock(&vod_mutex);
+        if (recover) vod_recover_subscription(ch);
+    }
 }
 
 
 // --- Main detection callback ---
 // user_data is the lens's vod_channel_t, set when its subscriber was created.
 static void detection_callback(const uint8_t *data, size_t size, void *user_data) {
-    pthread_mutex_lock(&vod_mutex);
+    g_mutex_lock(&vod_mutex);
+    if (vod_stopping) {
+        g_mutex_unlock(&vod_mutex);
+        return;
+    }
     vod_channel_t *ch = user_data ? (vod_channel_t *)user_data : &g_ch[0];
 
     // Update watchdog timestamp
-    ch->last_detection_time = g_get_real_time() / 1000000.0;
+    ch->last_detection_time = g_get_monotonic_time() / 1000000.0;
 
     // Reset timeout counter when data is received
     if (ch->consecutive_timeouts > 0) {
@@ -364,7 +335,7 @@ static void detection_callback(const uint8_t *data, size_t size, void *user_data
     VOD__Scene *scene = vod__scene__unpack(NULL, size, data);
     if (!scene) {
         LOG_WARN("%s: Failed to unpack detection protobuf data", __func__);
-        pthread_mutex_unlock(&vod_mutex);
+        g_mutex_unlock(&vod_mutex);
         return;
     }
 
@@ -527,7 +498,7 @@ static void detection_callback(const uint8_t *data, size_t size, void *user_data
         if (!out_objs) {
             LOG_WARN("%s: Memory allocation failed for output objects", __func__);
             vod__scene__free_unpacked(scene, NULL);
-            pthread_mutex_unlock(&vod_mutex);
+            g_mutex_unlock(&vod_mutex);
             LOG_TRACE("Error VOD>");
             return;
         }
@@ -581,7 +552,7 @@ static void detection_callback(const uint8_t *data, size_t size, void *user_data
     vod__scene__free_unpacked(scene, NULL);
     LOG_TRACE("VOD>");
 
-    pthread_mutex_unlock(&vod_mutex);
+    g_mutex_unlock(&vod_mutex);
 
     // Empty scenes advance this lens's occupancy debounce and periodic samples.
     if (callback) {
@@ -602,13 +573,13 @@ static void detection_callback(const uint8_t *data, size_t size, void *user_data
 
 // --- Optional: Periodic debug function ---
 gboolean VOD_Debug_timer(gpointer user_data) {
-    pthread_mutex_lock(&vod_mutex);
+    g_mutex_lock(&vod_mutex);
     int count = 0;
     for (int i = 0; i < VOD_MAX_LENSES; ++i)
         for (object_map_entry_t *entry = g_ch[i].object_map; entry; entry = entry->next)
             count++;
     LOG_TRACE("VOD Cache: %d\n", count);
-    pthread_mutex_unlock(&vod_mutex);
+    g_mutex_unlock(&vod_mutex);
     return G_SOURCE_CONTINUE;
 }
 
@@ -679,25 +650,12 @@ cJSON* VOD_Label_List(void) {
 }
 
 cJSON* VOD_Detector_Information() {
-    uint8_t *buffer = NULL;
-    size_t size = 0;
-    pthread_mutex_lock(&vod_mutex);
-    int ret = video_object_detection_subscriber_get_detector_information(&buffer, &size);
-    if (ret != VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS || !buffer) {
-        LOG("Failed to get detector information: %d\n", ret);
-        pthread_mutex_unlock(&vod_mutex);
-        return NULL;
-    }
-
-
-    VOD__DetectorInformation *det_info = vod__detector_information__unpack(NULL, size, buffer);
+    g_mutex_lock(&vod_mutex);
+    const VOD__DetectorInformation *det_info = g_ctx.det_info;
     if (!det_info) {
-        LOG("Failed to unpack detector information\n");
-        free(buffer);
-        pthread_mutex_unlock(&vod_mutex);
+        g_mutex_unlock(&vod_mutex);
         return NULL;
     }
-
 
     cJSON *root = cJSON_CreateObject();
 
@@ -747,10 +705,7 @@ cJSON* VOD_Detector_Information() {
     cJSON_AddItemToObject(root, "attributes", arr_attr_types);
 
 
-    // Cleanup
-    vod__detector_information__free_unpacked(det_info, NULL);
-    free(buffer);
-    pthread_mutex_unlock(&vod_mutex);
+    g_mutex_unlock(&vod_mutex);
     return root;
 }
 
@@ -784,12 +739,12 @@ static int vod_subscribe_lens(vod_channel_t *ch, int lens) {
         video_object_detection_subscriber_delete(&subscriber);
         return rc;
     }
-    pthread_mutex_lock(&vod_mutex);
+    g_mutex_lock(&vod_mutex);
     ch->subscriber = subscriber;
-    ch->last_detection_time = g_get_real_time() / 1000000.0;
+    ch->last_detection_time = g_get_monotonic_time() / 1000000.0;
     ch->consecutive_timeouts = 0;
-    ch->recovery_in_progress = false;
-    pthread_mutex_unlock(&vod_mutex);
+    ch->online = true;
+    g_mutex_unlock(&vod_mutex);
     LOG("Object detection successful on lens %d (channel %d)", lens, channel);
     return 0;
 }
@@ -813,17 +768,30 @@ int VOD_Lens_Capacity(void) {
 }
 
 
-int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses) {
-    pthread_mutex_lock(&vod_mutex);
+static gpointer vod_run_subscriptions(gpointer unused) {
+    for (int i = 0; i < g_lens_count && !vod_wait_for_stop(0); ++i) {
+        int rc = vod_subscribe_lens(&g_ch[i], i + 1);
+        g_main_context_invoke(NULL, vod_report_subscriptions, NULL);
+        if (rc && i == 0) return NULL;
+    }
+    while (!vod_wait_for_stop(5 * G_USEC_PER_SEC))
+        vod_check_subscriptions();
+    return NULL;
+}
+
+int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses, void (*changed)(void)) {
+    g_mutex_lock(&vod_mutex);
     LOG_TRACE("%s: Entry\n", __func__);
     if (!cb) {
         LOG_WARN("%s: Callback function is NULL", __func__);
-        pthread_mutex_unlock(&vod_mutex);
+        g_mutex_unlock(&vod_mutex);
         return -1;
     }
     memset(&g_ctx, 0, sizeof(g_ctx));
     memset(g_ch, 0, sizeof(g_ch));
     g_lens_count = 0;
+    vod_stopping = false;
+    subscriptions_changed = changed;
     g_ctx.cb = cb;
     g_ctx.user_data = user_data;
 
@@ -844,7 +812,7 @@ int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses) {
     g_ctx.num_classes = video_object_detection_subscriber_det_classes_get(&g_ctx.det_classes);
     if (g_ctx.num_classes <= 0) {
         LOG_WARN("%s: No detection classes found", __func__);
-        pthread_mutex_unlock(&vod_mutex);
+        g_mutex_unlock(&vod_mutex);
         return -2;
     }
 
@@ -853,14 +821,14 @@ int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses) {
     size_t size = 0;
     if (video_object_detection_subscriber_get_detector_information(&buffer, &size) != 0) {
         LOG_WARN("%s: Failed to get detector information", __func__);
-        pthread_mutex_unlock(&vod_mutex);
+        g_mutex_unlock(&vod_mutex);
         return -3;
     }
     g_ctx.det_info = vod__detector_information__unpack(NULL, size, buffer);
     free(buffer);
     if (!g_ctx.det_info) {
         LOG_WARN("%s: Failed to unpack detector information", __func__);
-        pthread_mutex_unlock(&vod_mutex);
+        g_mutex_unlock(&vod_mutex);
         return -4;
     }
 
@@ -874,69 +842,53 @@ int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses) {
     g_lens_count = lenses;
     for (int i = 0; i < lenses; ++i)
         g_ch[i].lens = i + 1;
-    pthread_mutex_unlock(&vod_mutex);
+    g_mutex_unlock(&vod_mutex);
 
-    // Lens 1's scenes start as soon as it is subscribed, so the next lenses
-    // subscribe without the mutex (like vod_recover_subscription)
-    int subscribed = 0;
-    for (int i = 0; i < lenses; ++i) {
-        int rc = vod_subscribe_lens(&g_ch[i], i + 1);
-        if (rc == 0) {
-            subscribed++;
-            continue;
-        }
-        pthread_mutex_lock(&vod_mutex);
-        g_ch[i].lens = 0;
-        pthread_mutex_unlock(&vod_mutex);
-        if (i == 0)
-            return rc;
-        LOG_WARN("VOD: lens %d skipped (error %d)", i + 1, rc);
+    subscription_thread = g_thread_try_new("vod-subscriptions", vod_run_subscriptions, NULL, NULL);
+    if (!subscription_thread) {
+        LOG_WARN("VOD: Could not start subscription worker");
+        return -9;
     }
-
-    if (watchdog_timer_id == 0) {
-        watchdog_timer_id = g_timeout_add_seconds(5, vod_watchdog_timer, NULL);
-        LOG("VOD watchdog timer started (timeout: %.0f seconds, max retries: %d)",
-            DETECTION_TIMEOUT_SECONDS, MAX_CONSECUTIVE_TIMEOUTS);
-    }
-
-    LOG("Object detection running on %d lens(es)", subscribed);
     return 0;
 }
 
 
 int VOD_Lenses(int *lenses, int max) {
-    pthread_mutex_lock(&vod_mutex);
+    g_mutex_lock(&vod_mutex);
     int n = 0;
     for (int i = 0; i < VOD_MAX_LENSES && n < max; ++i) {
-        if (g_ch[i].lens && g_ch[i].subscriber)
+        if (g_ch[i].online)
             lenses[n++] = g_ch[i].lens;
     }
-    pthread_mutex_unlock(&vod_mutex);
+    g_mutex_unlock(&vod_mutex);
     return n;
 }
 
 
 void VOD_Shutdown(void) {
-    pthread_mutex_lock(&vod_mutex);
+    g_mutex_lock(&vod_mutex);
 
-    // Stop watchdog timer
-    if (watchdog_timer_id != 0) {
-        g_source_remove(watchdog_timer_id);
-        watchdog_timer_id = 0;
-        LOG("VOD watchdog timer stopped");
+    vod_stopping = true;
+    g_cond_signal(&subscription_wakeup);
+    g_mutex_unlock(&vod_mutex);
+    if (subscription_thread) {
+        g_thread_join(subscription_thread);
+        subscription_thread = NULL;
     }
+    subscriptions_changed = NULL;
 
+    /* Unsubscribe may wait for a callback that needs vod_mutex. */
     for (int i = 0; i < VOD_MAX_LENSES; ++i) {
         vod_channel_t *ch = &g_ch[i];
         if (ch->subscriber) {
-            video_object_detection_subscriber_unsubscribe(ch->subscriber);
+            if (ch->online) video_object_detection_subscriber_unsubscribe(ch->subscriber);
             video_object_detection_subscriber_delete(&ch->subscriber);
-            ch->subscriber = NULL;
         }
-        clear_object_map(ch);
-        ch->last_detection_time = 0;
-        ch->consecutive_timeouts = 0;
-        ch->recovery_in_progress = false;
+    }
+    g_mutex_lock(&vod_mutex);
+    for (int i = 0; i < VOD_MAX_LENSES; ++i) {
+        clear_object_map(&g_ch[i]);
+        g_ch[i].online = false;
     }
     if (g_ctx.det_classes) {
         video_object_detection_subscriber_det_classes_free(g_ctx.det_classes, g_ctx.num_classes);
@@ -947,16 +899,15 @@ void VOD_Shutdown(void) {
         vod__detector_information__free_unpacked(g_ctx.det_info, NULL);
         g_ctx.det_info = NULL;
     }
-    closelog();
     LOG("VOD_Shutdown completed\n");
-    pthread_mutex_unlock(&vod_mutex);
+    g_mutex_unlock(&vod_mutex);
 }
 
 
 void VOD_Reset(void) {
-    pthread_mutex_lock(&vod_mutex);
+    g_mutex_lock(&vod_mutex);
     LOG("VOD cache reset\n");
-    double now = g_get_real_time() / 1000000.0;
+    double now = g_get_monotonic_time() / 1000000.0;
     for (int i = 0; i < VOD_MAX_LENSES; ++i) {
         clear_object_map(&g_ch[i]);
         // Reset watchdog state
@@ -974,5 +925,5 @@ void VOD_Reset(void) {
     }
 
     LOG("VOD_Reset: All caches cleared\n");
-    pthread_mutex_unlock(&vod_mutex);
+    g_mutex_unlock(&vod_mutex);
 }

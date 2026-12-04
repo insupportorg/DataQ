@@ -2,7 +2,7 @@
 from native_harness import APP, function, run
 
 lens = (APP / "Lens.c").read_text(encoding="utf-8-sig")
-backend = lens[lens.index("static const char* const LENS_KEYS"):lens.index("void Lens_Set_Active(")]
+backend = lens[lens.index("static const char* const LENS_KEYS"):]
 legacy = function((APP / "ACAP.c").read_text(encoding="utf-8-sig"),
                   "ACAP_ENDPOINT_settings(const ACAP_HTTP_Response")
 
@@ -14,10 +14,15 @@ run(r'''
 #include "Lens.h"
 #define LOG(...)
 #define LOG_TRACE(...)
+#define LOG_WARN(...)
 typedef struct { const char *id, *body; } Request;
 typedef Request* ACAP_HTTP_Request;
 typedef int* ACAP_HTTP_Response;
 static cJSON *app, *disk;
+static int (*prepare_settings)(cJSON*);
+static int reported_lenses;
+static void ACAP_Settings_Set_Prepare(int (*prepare)(cJSON*)) { prepare_settings = prepare; }
+static void ACAP_STATUS_SetNumber(const char *group, const char *name, int n) { reported_lenses = n; }
 static int depth, writable = 1, resets[LENS_MAX + 1], matrix_size[LENS_MAX + 1];
 static void (*ACAP_UpdateCallback)(const char*, cJSON*);
 static void ACAP_Settings_Lock(void) { ++depth; }
@@ -66,9 +71,16 @@ static void expect(int lens, const char *key, const char *json) {
 int main(void) {
     app = cJSON_Parse("{\"settings\":{\"scene\":{\"confidence\":30,\"rotation\":90,\"cog\":2},\"anomaly\":{},"
                       "\"stitch\":{},\"matrix\":[],\"markers\":[],\"lenses\":[]}}");
+    cJSON* device = cJSON_AddObjectToObject(app, "device");
     ACAP_UpdateCallback = Lens_Settings_Updated;
     Lens_Init(2);
     assert(resets[1] == 1 && resets[2] == 1);
+    const int active[] = {1, 2};
+    Lens_Set_Active(active, 2);
+    assert(reported_lenses == 2 && Lens_Count() == 2 && Lens_Number(1) == 2);
+    Lens_Set_Active(NULL, 0);
+    cJSON* listed = cJSON_GetObjectItem(device, "lenses");
+    assert(reported_lenses == 0 && Lens_Count() == 0 && cJSON_IsArray(listed) && !listed->child);
     /* Lens 2 takes lens 1's filters, not how lens 1 is mounted */
     expect(2, "scene", "{\"confidence\":30,\"rotation\":0,\"cog\":1,\"aoi_polygon\":[],\"exclusions\":[]}");
 
@@ -94,6 +106,11 @@ int main(void) {
     cJSON_Delete(snapshot);
     expect(2, "anomaly", "{\"threshold\":2}");
     assert(resets[2] == 1);
+    /* A restart reads the normalized filters from disk after a partial restore. */
+    assert(cJSON_Compare(disk, cJSON_GetObjectItem(app, "settings"), 1));
+    saved_lens = cJSON_GetArrayItem(cJSON_GetObjectItem(disk, "lenses"), 0);
+    saved_scene = cJSON_GetObjectItem(saved_lens, "scene");
+    assert(cJSON_GetObjectItem(saved_scene, "confidence")->valueint == 30);
 
     const char *calibration = "{\"markers\":[[0,0,1,2]],\"matrix\":[1,0,0,0,1,0,0,0,1]}";
     writable = 0;

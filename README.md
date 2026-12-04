@@ -212,7 +212,9 @@ In scenes with strong perspective (e.g., a street receding from the camera) wher
 
 ### Object Stitching
 
-Automatically merges path segments from the same physical object that temporarily disappears and reappears (e.g., a person walking behind a pillar). Without stitching, each disappearance produces a separate path; with stitching, they are joined into one continuous path.
+Select a lens on the **Advanced** page to edit its stitch area and matching settings.
+
+DataQ automatically merges path segments from the same physical object that temporarily disappears and reappears (e.g., a person walking behind a pillar). Without stitching, each disappearance produces a separate path; with stitching, they are joined into one continuous path.
 
 **Settings:**
 - **Max Duration (s)** — Maximum gap between the end of one path and the start of the next for them to be considered the same object (1–10 seconds).
@@ -347,7 +349,6 @@ For VMS (Video Management Systems), a stateful event "anomaly" will be fired and
 
 **Fixes**
 - Anomaly areas and the perspective guard cut-off survive a restart. Saved settings keys that are not in the defaults were dropped at startup.
-- Switching stitching on or off on the Paths page keeps the stitch area, duration, angle threshold and class switch, and Save Settings there keeps the angle threshold and class switch.
 - A settings save that cannot be written to disk now changes nothing and returns an error. Before, the change was applied anyway and then lost at the next restart.
 - Changing stitch settings while a held path was about to be published could publish or free that path twice.
 

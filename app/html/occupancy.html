@@ -62,7 +62,7 @@
                             <span id="statusMessage">Connected</span>
                         </div>
                     </div>
-                    <div id="locationContent" class="location-content">
+                    <div id="locationContent" class="location-content" inert>
                         <div class="card-body p-2">
                             <div class="row g-2 flex-nowrap align-items-start">
 
@@ -774,6 +774,9 @@ function PlayVideo(aspect, rotation) {
 
 /* Another lens: its own areas, live dots and video */
 async function changeLens() {
+    const content = document.getElementById('locationContent');
+    content.inert = true;
+    $('#video-view').css('visibility', 'hidden');
     if (drawMode) cancelDrawMode();
     editAreaIdx = -1;
     dragVertex  = -1;
@@ -781,11 +784,12 @@ async function changeLens() {
     isDragging  = false;
     liveDetections = [];
     updateHint();
-    renderAreaList();
-    const lens = DataQLens.current();
     if (!await DataQLens.load(app)) return;
-    if (DataQLens.current() !== lens) renderAreaList();   /* back on the previous lens */
+    liveDetections = [];
     PlayVideo(DataQLens.aspect(), app.settings.scene.rotation);
+    renderAreaList();
+    $('#video-view').css('visibility', 'visible');
+    content.inert = false;
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
@@ -846,9 +850,7 @@ $(document).ready(function() {
             }
 
             DataQLens.init(app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
-            renderAreaList();
-            /* The video's rotation is the lens's scene setting */
-            DataQLens.load(app).then(() => PlayVideo(DataQLens.aspect(), app.settings.scene.rotation));
+            changeLens();
 
             /* Canvas event listeners */
             const canvas = document.getElementById('area-canvas');

@@ -357,6 +357,11 @@ int main(void) {
     process(people("Car", 2, both), 3);
     CHECK(strcmp(published, "occupancy/SERIAL@3={\"Car\":2} ") == 0);
     CHECK(strcmp(status, "counter_3={\"Car\":2} ") == 0);
+    /* Editing lens 2 must preserve both lens 3's last count and lens 1's area. */
+    cJSON* areas = cJSON_GetObjectItem(cJSON_GetObjectItem(settings, "occupancy"), "areas");
+    cJSON* yard = cJSON_GetArrayItem(areas, 1);
+    cJSON_SetValuestring(cJSON_GetObjectItem(yard, "name"), "Gate");
+    Occupancy_Load_Areas();
     process(people("Car", 0, NULL), 3);
     CHECK(strcmp(published, "occupancy/SERIAL@3={\"Car\":0} ") == 0);
 
@@ -367,19 +372,24 @@ int main(void) {
     CHECK(published[0] == 0 && status[0] == 0);
 
     /* A quiet lens delivers empty frames until its pending decrease matures. */
+    process(people("Human", 2, both), 2);
+    CHECK(strcmp(published, "occupancy/SERIAL/Gate@2={\"Human\":1} ") == 0);
     cJSON* occ = cJSON_GetObjectItem(settings, "occupancy");
     cJSON_SetNumberValue(cJSON_GetObjectItem(occ, "holdTime"), 3);
     process(people("Human", 0, NULL), 2);
     CHECK(published[0] == 0);
     now_ms += 3000;
     process(people("Human", 0, NULL), 2);
-    CHECK(strcmp(published, "occupancy/SERIAL/Yard@2={\"Human\":0} ") == 0);
+    CHECK(strcmp(published, "occupancy/SERIAL/Gate@2={\"Human\":0} ") == 0);
 
     /* Periodic, no areas: each lens averages its own frames; lens 1 keeps the old status key */
     load("{\"occupancy\":{" COMMON ",\"publishMode\":\"periodic\",\"periodicInterval\":1,\"areas\":[]}}");
     CHECK(g_area_count == 0 && g_occ_periodic);
     process(people("Human", 2, both), 1);
     CHECK(published[0] == 0 && strcmp(status, "counter={\"Human\":2} ") == 0);
+    areas = cJSON_GetObjectItem(cJSON_GetObjectItem(settings, "occupancy"), "areas");
+    cJSON_AddItemToArray(areas, cJSON_Parse("{\"id\":4,\"name\":\"Side\",\"lens\":4,\"polygon\":" RIGHT "}"));
+    Occupancy_Load_Areas();
     process(people("Human", 1, left), 1);
     process(people("Car", 1, left), 2);
     CHECK(strcmp(status, "counter_2={\"Car\":1} ") == 0);

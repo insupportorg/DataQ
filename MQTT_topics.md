@@ -40,7 +40,7 @@ Only payloads count from 0. Settings, the `lens?id=N` and `objectdetections?lens
 }
 ```
 
-`lenses` is the number of lenses DataQ runs object detection on.
+`lenses` counts active object detection subscriptions. It can be zero during startup or when detection is unavailable. DataQ updates the retained connection message when the active lenses change.
 
 ### Disconnected payload (LWT)
 ```jsonc

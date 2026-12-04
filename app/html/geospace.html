@@ -414,8 +414,15 @@ function initializeVideo() {
 
 /* Another lens: its own video, tracker overlay and calibration markers. The
  * map keeps every lens's objects: they share one GPS space. */
+let displayedLens = 0;
 async function changeLens() {
     $('#video-view').css('visibility', 'hidden');
+    if (!await DataQLens.load(App)) return;
+    if (displayedLens === DataQLens.current()) {
+        $('#video-view').css('visibility', 'visible');
+        return;
+    }
+    displayedLens = DataQLens.current();
     AppState.markers.forEach(marker => {
         marker.videoMarker.remove();
         AppState.map.removeLayer(marker.mapMarker);
@@ -426,7 +433,6 @@ async function changeLens() {
     const ctx = document.getElementById('detection-canvas').getContext('2d');
     ctx.clearRect(0, 0, 1000, 1000);
 
-    if (!await DataQLens.load(App)) return;
     initializeVideo();
     $('#video-view').css('visibility', 'visible');
     initializeSavedMarkers(App.settings.markers || []);
@@ -1131,7 +1137,7 @@ function onMessageArrived(message) {
 	}
 
 	/* The video overlay shows the selected lens only; the map shows every lens */
-	if( topic === "tracker" && DataQLens.matches(detection)) {
+	if( topic === "tracker" && displayedLens === DataQLens.current() && DataQLens.matches(detection)) {
 		if (detection.active )
 			detections[detection.id] = detection;
 		else

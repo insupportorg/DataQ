@@ -1081,7 +1081,7 @@ gboolean update_trackers(gpointer user_data) {
     return TRUE;
 }
 
-int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_Callback tracker, int lenses) {
+int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_Callback tracker, int lenses, void (*changed)(void)) {
     /* Predictions are device-wide and configured in lens 1's scene. */
     cJSON* scene = Lens_Get(1, "scene");
     int allow_predictions = cJSON_IsFalse(cJSON_GetObjectItem(scene, "tracker_confidence"));
@@ -1094,7 +1094,7 @@ int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_C
 
     /* Not under detection_mutex: VOD_Data of the lenses already subscribed
      * takes it while the next lenses subscribe, which can take long. */
-    if (VOD_Init(VOD_Data, NULL, allow_predictions, lenses) != 0) {
+    if (VOD_Init(VOD_Data, NULL, allow_predictions, lenses, changed) != 0) {
         LOG_WARN("%s: Object detection service failed\n", __func__);
         LOG_TRACE("%s: Exit\n",__func__);
         return 0;

@@ -25,7 +25,7 @@ void        Lens_Init(int capacity);
 /* The lenses detection runs on (ascending). Publishes device "lenses". */
 void        Lens_Set_Active(const int* lenses, int count);
 
-int         Lens_Count(void);              /* Active lenses, at least 1 */
+int         Lens_Count(void);              /* Running subscriptions, zero if none */
 int         Lens_Number(int index);        /* Lens of index 0..Lens_Count()-1 */
 int         Lens_Valid(int lens);          /* 1..LENS_MAX */
 const char* Lens_Aspect(int lens);         /* Sensor aspect, e.g. "16:9" */

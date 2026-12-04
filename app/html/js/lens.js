@@ -138,7 +138,7 @@ var DataQLens = (function () {
 
     /* For <media-stream-player>: nothing on a single-lens camera, as before */
     function cameraAttr() {
-        return lenses.length > 1 ? ' camera="' + selected + '"' : '';
+        return selected !== 1 || lenses.length > 1 ? ' camera="' + selected + '"' : '';
     }
 
     /* An MQTT payload of the selected lens. Payloads number lenses from 0

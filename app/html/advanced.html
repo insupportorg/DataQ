@@ -49,7 +49,7 @@
                                 <span id="statusMessage">Connected</span>
                             </div>
                         </div>
-                        <div class="card-body p-0">
+                        <div id="lensSettings" class="card-body p-0" inert>
                             <div class="row g-0">
                                 <!-- Left: Video + Overlay -->
                                 <div class="col-lg-8 col-md-7 p-3">
@@ -314,8 +314,7 @@ $(document).ready(function() {
             });
 
             // The scene and stitch settings are the selected lens's
-            await DataQLens.load(app);
-            showLensSettings();
+            await changeLens();
 
             window.addEventListener('resize', function() { areaSelector.resizeCanvas(); });
         },
@@ -419,7 +418,7 @@ function showLensSettings() {
     const stitchSettings = app.settings.stitch || {};
     $('#stitch-enable-switch').prop('checked', stitchSettings.active || false);
     $('#stitch-duration').val(stitchSettings.duration || 4);
-    $('#stitch-angle-threshold').val(stitchSettings.angle_threshold || 40);
+    $('#stitch-angle-threshold').val(stitchSettings.angle_threshold ?? 40);
     $('#stitch-allow-class-switch').prop('checked', stitchSettings.allow_class_switch || false);
     $('#stitch-controls').toggle(!!stitchSettings.active);
 
@@ -433,17 +432,17 @@ function showLensSettings() {
     PlayVideo(DataQLens.aspect(), app.settings.scene.rotation);
 
     const stitchArea = {
-        x1: stitchSettings.x1 || 250,
-        y1: stitchSettings.y1 || 250,
-        x2: stitchSettings.x2 || 750,
-        y2: stitchSettings.y2 || 750
+        x1: stitchSettings.x1 ?? 250,
+        y1: stitchSettings.y1 ?? 250,
+        x2: stitchSettings.x2 ?? 750,
+        y2: stitchSettings.y2 ?? 750
     };
 
     const cutoffArea = {
-        x1: cutoffSettings.x1 || 50,
-        y1: cutoffSettings.y1 || 50,
-        x2: cutoffSettings.x2 || 950,
-        y2: cutoffSettings.y2 || 950
+        x1: cutoffSettings.x1 ?? 50,
+        y1: cutoffSettings.y1 ?? 50,
+        x2: cutoffSettings.x2 ?? 950,
+        y2: cutoffSettings.y2 ?? 950
     };
 
     areaSelector.setAreas({ stitch: stitchArea, cutoff: cutoffArea });
@@ -452,10 +451,21 @@ function showLensSettings() {
 
 /* Another lens: its own settings, areas, paths and video */
 async function changeLens() {
+    const content = document.getElementById('lensSettings');
+    const requested = DataQLens.current();
+    content.inert = true;
+    $('#video-view').css('visibility', 'hidden');
+    areaSelector.hideAreas();
     paths = [];
     DrawPaths();
     if (!await DataQLens.load(appData)) return;
+    if (DataQLens.current() !== requested) {
+        paths = [];
+        DrawPaths();
+    }
     showLensSettings();
+    $('#video-view').css('visibility', 'visible');
+    content.inert = false;
 }
 
 function saveSceneSettings() {

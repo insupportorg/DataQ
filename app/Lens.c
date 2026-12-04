@@ -54,7 +54,7 @@ int Lens_Of_Payload(const cJSON* payload) {
 }
 
 int Lens_Count(void) {
-    return lens_active_count > 0 ? lens_active_count : 1;
+    return lens_active_count;
 }
 
 int Lens_Number(int index) {
@@ -108,7 +108,10 @@ static cJSON* lens_element(cJSON* settings, int lens, int create) {
         cJSON_Delete(item);
         return NULL;
     }
-    cJSON_AddItemToArray(lenses, item);
+    if (!cJSON_AddItemToArray(lenses, item)) {
+        cJSON_Delete(item);
+        return NULL;
+    }
     return item;
 }
 
@@ -161,17 +164,23 @@ cJSON* Lens_Get(int lens, const char* key) {
     return copy;
 }
 
-/* Put inherited filters in the settings that the next save will persist.
- * This also handles partial lens entries restored via the settings endpoint. */
-static void lens_seed_filters(void) {
+/* Materialize inherited filters in the tree being saved so the same values
+ * are applied now and after a restart. Caller holds the settings lock. */
+static int lens_seed_filters(cJSON* settings) {
     for (int lens = 2; lens <= lens_capacity; ++lens) {
-        cJSON* element = lens_element(settings_root(), lens, 1);
-        if (!cJSON_GetObjectItem(element, "scene"))
-            set_item(element, "scene", cJSON_Duplicate(cJSON_GetObjectItem(lens_defaults, "scene"), 1));
-        if (!cJSON_GetObjectItem(element, "stitch"))
-            set_item(element, "stitch", cJSON_Duplicate(cJSON_GetObjectItem(lens_defaults, "stitch"), 1));
+        cJSON* element = lens_element(settings, lens, 1);
+        if (!element)
+            return 0;
+        if (!cJSON_GetObjectItem(element, "scene") &&
+            !set_item(element, "scene", cJSON_Duplicate(cJSON_GetObjectItem(lens_defaults, "scene"), 1)))
+            return 0;
+        if (!cJSON_GetObjectItem(element, "stitch") &&
+            !set_item(element, "stitch", cJSON_Duplicate(cJSON_GetObjectItem(lens_defaults, "stitch"), 1)))
+            return 0;
     }
+    return 1;
 }
+
 static int lens_changed(cJSON* applied, const char* key, cJSON* value) {
     cJSON* old = cJSON_GetObjectItem(applied, key);
     if (!old && !value)
@@ -224,11 +233,8 @@ void Lens_Settings_Updated(const char* service, cJSON* data) {
         strcmp(service, "matrix") && strcmp(service, "lenses")))
         return;
     ACAP_Settings_Lock();
-    if (lens_capacity) {
-        if (strcmp(service, "lenses") == 0)
-            lens_seed_filters();
+    if (lens_capacity)
         lens_sync_locked(0);
-    }
     ACAP_Settings_Unlock();
 }
 
@@ -378,7 +384,9 @@ void Lens_Init(int capacity) {
     cJSON* settings = settings_root();
     lens_defaults = lens_build_defaults(cJSON_GetObjectItem(settings, "scene"),
                                         cJSON_GetObjectItem(settings, "stitch"));
-    lens_seed_filters();
+    if (!lens_seed_filters(settings))
+        LOG_WARN("Could not initialize inherited lens filters\n");
+    ACAP_Settings_Set_Prepare(lens_seed_filters);
     lens_sync_locked(1);
     ACAP_Settings_Unlock();
     ACAP_HTTP_Node("lens", Lens_HTTP);
@@ -391,10 +399,6 @@ void Lens_Set_Active(const int* lenses, int count) {
     for (int i = 0; lenses && i < count && lens_active_count < LENS_MAX; ++i) {
         if (Lens_Valid(lenses[i]))
             lens_active[lens_active_count++] = lenses[i];
-    }
-    if (lens_active_count == 0) {
-        lens_active[0] = 1;
-        lens_active_count = 1;
     }
 
     /* Served by GET app as device.lenses */

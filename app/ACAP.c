@@ -58,6 +58,13 @@ struct ACAP_HTTP_Response_T {
 static cJSON* app = NULL;
 static cJSON* status_container = NULL;
 static GRecMutex settings_mutex;
+static int (*prepare_settings)(cJSON* settings);
+
+void ACAP_Settings_Set_Prepare(int (*prepare)(cJSON* settings)) {
+    ACAP_Settings_Lock();
+    prepare_settings = prepare;
+    ACAP_Settings_Unlock();
+}
 
 void ACAP_Settings_Lock(void) {
     g_rec_mutex_lock(&settings_mutex);
@@ -276,11 +283,17 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
         if (staged) {
             cJSON* param = params->child;
             while (param) {
-                if (cJSON_GetObjectItem(staged, param->string))
-                    cJSON_ReplaceItemInObject(staged, param->string, cJSON_Duplicate(param, 1));
+                if (cJSON_GetObjectItem(staged, param->string)) {
+                    cJSON* copy = cJSON_Duplicate(param, 1);
+                    if (!cJSON_ReplaceItemInObject(staged, param->string, copy)) {
+                        cJSON_Delete(copy);
+                        break;
+                    }
+                }
                 param = param->next;
             }
-            saved = ACAP_FILE_Write("localdata/settings.json", staged);
+            if (!param && (!prepare_settings || prepare_settings(staged)))
+                saved = ACAP_FILE_Write("localdata/settings.json", staged);
         }
         if (saved) {
             cJSON* param = params->child;

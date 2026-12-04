@@ -79,10 +79,16 @@ test('only the latest load renders, including when a lens is selected again', as
     assert.deepEqual(rendered, ['current lens 2']);
     assert.equal(c.App.settings.markers[0], 'current lens 2');
 
+    const draft = { normalizedX: 123, normalizedY: 456 };
+    vm.runInContext('AppState.markers', c).set(1, draft);
     select(1);
     const failed = c.changeLens();
+    c.onMessageArrived({ destinationName: 'tracker/serial', payloadString: '{"id":"other","active":true,"lens":0}' });
+    assert.equal(vm.runInContext('detections.other', c), undefined);
     requests[3].failure();
     await failed;
+    assert.equal(c.DataQLens.current(), 2);
+    assert.equal(vm.runInContext('AppState.markers.get(1)', c), draft);
     assert.deepEqual(rendered, ['current lens 2']);
 });
 
