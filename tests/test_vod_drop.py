@@ -301,26 +301,27 @@ int main(void) {
     CHECK(others == 1);
 
     // Several lenses: each keeps its own tracks. The same VOD id on two lenses gives two
-    // consumer ids (track * 10 + lens), and one lens's scenes never age or end the other's.
+    // consumer ids (track * 10 + the lens as payloads number it, lens - 1), and one lens's
+    // scenes never age or end the other's.
     reset_lenses(2);
     first.id = 57;
     frame_on(1, detections, 1, NULL, 0);
     CHECK(observed_lens == 1);
-    expect("571", true, true);
+    expect("570", true, true);
     frame_on(2, detections, 1, NULL, 0);
     CHECK(observed_lens == 2);
-    expect("572", true, true);
+    expect("571", true, true);
     for (int i = 0; i < 10; ++i) frame_on(2, NULL, 0, NULL, 0);
     CHECK(observed_lens == 2 && observed_count == 0);
     CHECK(g_ch[1].object_map == NULL && g_ch[0].object_map != NULL);
     frame_on(1, detections, 1, NULL, 0);
-    expect("571", true, true);
+    expect("570", true, true);
     frame_on(2, detections, 1, NULL, 0);
     deletion.object_id = 57;
     frame_on(2, NULL, 0, events, 1);
-    expect("572", false, false);
+    expect("571", false, false);
     frame_on(1, detections, 1, NULL, 0);
-    expect("571", true, true);
+    expect("570", true, true);
     deletion.object_id = 1;
 
     // A single lens keeps the raw VOD id.

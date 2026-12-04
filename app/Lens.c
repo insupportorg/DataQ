@@ -44,6 +44,15 @@ int Lens_Valid(int lens) {
     return lens >= 1 && lens <= LENS_MAX;
 }
 
+void Lens_Add_To_Payload(cJSON* payload, int lens) {
+    cJSON_AddNumberToObject(payload, "lens", lens - 1);
+}
+
+int Lens_Of_Payload(const cJSON* payload) {
+    const cJSON* index = cJSON_GetObjectItem(payload, "lens");
+    return cJSON_IsNumber(index) ? index->valueint + 1 : 1;
+}
+
 int Lens_Count(void) {
     return lens_active_count > 0 ? lens_active_count : 1;
 }
@@ -103,13 +112,17 @@ static cJSON* lens_element(cJSON* settings, int lens, int create) {
     return item;
 }
 
-/* Same filters as lens 1, but none of its geometry: that was drawn on another view */
+/* Same filters as lens 1, but none of its geometry: that was drawn on another view.
+ * Rotation and COG describe how lens 1 is mounted, so a new lens starts from the
+ * app defaults (settings/settings.json) instead. */
 static cJSON* lens_build_defaults(cJSON* scene1, cJSON* stitch1) {
     cJSON* defaults = cJSON_CreateObject();
 
     cJSON* scene = scene1 ? cJSON_Duplicate(scene1, 1) : cJSON_CreateObject();
     set_item(scene, "aoi_polygon", cJSON_CreateArray());
     set_item(scene, "exclusions", cJSON_CreateArray());
+    set_item(scene, "rotation", cJSON_CreateNumber(0));
+    set_item(scene, "cog", cJSON_CreateNumber(1));
     cJSON_DeleteItemFromObject(scene, "aoi");
     cJSON* cutoff = cJSON_GetObjectItem(scene, "cutoff");
     if (cutoff)

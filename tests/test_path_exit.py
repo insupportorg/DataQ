@@ -1,5 +1,5 @@
 """Path durations cover birth through exit. python tests/test_path_exit.py"""
-from native_harness import APP, function, run
+from native_harness import APP, LENS_PAYLOAD, function, run
 
 source = (APP / "main.c").read_text(encoding="utf-8-sig")
 helpers = "\n".join(function(source, signature) for signature in (
@@ -20,7 +20,7 @@ run(r'''
 int GeoSpace_transform(int lens, int x, int y, double *lat, double *lon) { (void)lens; (void)x; (void)y; (void)lat; (void)lon; return 0; }
 double ACAP_DEVICE_Timestamp(void) { return 5000; }
 cJSON* PathCache;
-''' + helpers + r'''
+''' + LENS_PAYLOAD + helpers + r'''
 static cJSON* tracker(double timestamp, double previous, int active, int cx) {
     cJSON* obj = cJSON_CreateObject();
     cJSON_AddStringToObject(obj, "id", "7");

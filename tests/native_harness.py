@@ -26,6 +26,14 @@ def function(source, signature):
     return source[definition.start():end]
 
 
+_LENS = (APP / "Lens.c").read_text(encoding="utf-8-sig")
+# Lens.c's conversion between lens numbers (from 1) and the "lens" of payloads (from 0),
+# for code that writes or reads a payload's lens. Include cJSON.h before it.
+LENS_PAYLOAD = "\n".join(function(_LENS, signature) for signature in (
+    "void Lens_Add_To_Payload(", "int Lens_Of_Payload(",
+)) + "\n"
+
+
 def run(code, sources=()):
     compiler = next((shutil.which(name) for name in ("cc", "gcc", "clang", "cl")
                      if shutil.which(name)), None)

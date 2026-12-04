@@ -94,10 +94,11 @@ static int vod_channel_of_lens(int lens) {
 }
 
 
-// Output id. With several lenses the lens is the last digit, so ids are unique per camera.
+// Output id. With several lenses the last digit is the lens as payloads number it, from 0
+// (lens N is N - 1), so ids are unique per camera.
 static void format_out_id(char *buf, size_t len, uint32_t out_id, int lens) {
     if (g_lens_count > 1)
-        snprintf(buf, len, "%llu", (unsigned long long)out_id * 10ULL + (unsigned long long)lens);
+        snprintf(buf, len, "%llu", (unsigned long long)out_id * 10ULL + (unsigned long long)(lens - 1));
     else
         snprintf(buf, len, "%u", out_id);
 }
@@ -757,34 +758,39 @@ cJSON* VOD_Detector_Information() {
 
 // --- Initialization and shutdown ---
 
-// Creates and starts the subscription of one lens. Call with vod_mutex held.
-static int vod_subscribe_lens(vod_channel_t *ch) {
-    int channel = vod_channel_of_lens(ch->lens);
-    if (video_object_detection_subscriber_create(&ch->subscriber, ch, channel) != 0) {
-        LOG_WARN("%s: Failed to create subscriber for lens %d (channel %d)", __func__, ch->lens, channel);
-        ch->subscriber = NULL;
+// Creates and starts the subscription of one lens, whose ch->lens is already set.
+// Call WITHOUT vod_mutex: subscribe can block for a long time, and the lenses
+// subscribed before this one deliver scenes meanwhile, which take vod_mutex.
+// The subscriber is stored in ch under the mutex once it runs.
+static int vod_subscribe_lens(vod_channel_t *ch, int lens) {
+    int channel = vod_channel_of_lens(lens);
+    video_object_detection_subscriber_t *subscriber = NULL;
+    if (video_object_detection_subscriber_create(&subscriber, ch, channel) != 0) {
+        LOG_WARN("%s: Failed to create subscriber for lens %d (channel %d)", __func__, lens, channel);
         return -5;
     }
     int rc = 0;
-    if (video_object_detection_subscriber_set_get_detection_callback(ch->subscriber, detection_callback) != 0) {
-        LOG_WARN("%s: Failed to set detection callback for lens %d", __func__, ch->lens);
+    if (video_object_detection_subscriber_set_get_detection_callback(subscriber, detection_callback) != 0) {
+        LOG_WARN("%s: Failed to set detection callback for lens %d", __func__, lens);
         rc = -6;
-    } else if (video_object_detection_subscriber_set_receive_empty_hits(ch->subscriber, true) != 0) {
-        LOG_WARN("%s: Failed to set empty hits for lens %d", __func__, ch->lens);
+    } else if (video_object_detection_subscriber_set_receive_empty_hits(subscriber, true) != 0) {
+        LOG_WARN("%s: Failed to set empty hits for lens %d", __func__, lens);
         rc = -7;
-    } else if (video_object_detection_subscriber_subscribe(ch->subscriber) != 0) {
-        LOG_WARN("%s: Failed to subscribe to detection service for lens %d", __func__, ch->lens);
+    } else if (video_object_detection_subscriber_subscribe(subscriber) != 0) {
+        LOG_WARN("%s: Failed to subscribe to detection service for lens %d", __func__, lens);
         rc = -8;
     }
     if (rc != 0) {
-        video_object_detection_subscriber_delete(&ch->subscriber);
-        ch->subscriber = NULL;
+        video_object_detection_subscriber_delete(&subscriber);
         return rc;
     }
+    pthread_mutex_lock(&vod_mutex);
+    ch->subscriber = subscriber;
     ch->last_detection_time = g_get_real_time() / 1000000.0;
     ch->consecutive_timeouts = 0;
     ch->recovery_in_progress = false;
-    LOG("Object detection successful on lens %d (channel %d)", ch->lens, channel);
+    pthread_mutex_unlock(&vod_mutex);
+    LOG("Object detection successful on lens %d (channel %d)", lens, channel);
     return 0;
 }
 
@@ -792,8 +798,10 @@ static int vod_subscribe_lens(vod_channel_t *ch) {
 // Every lens the camera can run detection on at once, up to VOD_MAX_LENSES.
 int VOD_Lens_Capacity(void) {
     int nbr_channels = 1, simultaneous = 1;
-    if (video_object_detection_subscriber_get_nbr_channels(&nbr_channels) != VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS || nbr_channels < 1)
+    if (video_object_detection_subscriber_get_nbr_channels(&nbr_channels) != VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS || nbr_channels < 1) {
+        LOG_WARN("VOD: number of channels unavailable, using lens 1 only");
         nbr_channels = 1;
+    }
     if (video_object_detection_subscriber_get_nbr_channels_simultaneously(&simultaneous) != VIDEO_OBJECT_DETECTION_SUBSCRIBER_SUCCESS || simultaneous < 1)
         simultaneous = nbr_channels;
     int capacity = nbr_channels < simultaneous ? nbr_channels : simultaneous;
@@ -805,7 +813,7 @@ int VOD_Lens_Capacity(void) {
 }
 
 
-int VOD_Init(vod_callback_t cb, void *user_data, int predictions) {
+int VOD_Init(vod_callback_t cb, void *user_data, int predictions, int lenses) {
     pthread_mutex_lock(&vod_mutex);
     LOG_TRACE("%s: Entry\n", __func__);
     if (!cb) {
@@ -857,27 +865,32 @@ int VOD_Init(vod_callback_t cb, void *user_data, int predictions) {
     }
 
 
-    int wanted = VOD_Lens_Capacity();
+    // The lenses the settings were applied for (see VOD_Lens_Capacity)
+    if (lenses < 1) lenses = 1;
+    if (lenses > VOD_MAX_LENSES) lenses = VOD_MAX_LENSES;
 
     // Ids carry the lens whenever the camera has several, even if one fails to subscribe,
     // so a lens failing at boot never switches the id format of the others.
-    g_lens_count = wanted;
+    g_lens_count = lenses;
+    for (int i = 0; i < lenses; ++i)
+        g_ch[i].lens = i + 1;
+    pthread_mutex_unlock(&vod_mutex);
 
+    // Lens 1's scenes start as soon as it is subscribed, so the next lenses
+    // subscribe without the mutex (like vod_recover_subscription)
     int subscribed = 0;
-    for (int i = 0; i < wanted; ++i) {
-        vod_channel_t *ch = &g_ch[i];
-        ch->lens = i + 1;
-        int rc = vod_subscribe_lens(ch);
-        if (rc != 0) {
-            if (ch->lens == 1) {
-                pthread_mutex_unlock(&vod_mutex);
-                return rc;
-            }
-            LOG_WARN("VOD: lens %d skipped (error %d)", ch->lens, rc);
-            ch->lens = 0;
+    for (int i = 0; i < lenses; ++i) {
+        int rc = vod_subscribe_lens(&g_ch[i], i + 1);
+        if (rc == 0) {
+            subscribed++;
             continue;
         }
-        subscribed++;
+        pthread_mutex_lock(&vod_mutex);
+        g_ch[i].lens = 0;
+        pthread_mutex_unlock(&vod_mutex);
+        if (i == 0)
+            return rc;
+        LOG_WARN("VOD: lens %d skipped (error %d)", i + 1, rc);
     }
 
     if (watchdog_timer_id == 0) {
@@ -887,7 +900,6 @@ int VOD_Init(vod_callback_t cb, void *user_data, int predictions) {
     }
 
     LOG("Object detection running on %d lens(es)", subscribed);
-    pthread_mutex_unlock(&vod_mutex);
     return 0;
 }
 

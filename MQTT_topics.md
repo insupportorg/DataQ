@@ -13,9 +13,11 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 
 ### Multilens cameras
 
-DataQ runs object detection on every lens the camera can analyse at the same time. Topics are the same for all lenses. The `detections`, `tracker`, `path`, `occupancy`, `geospace` and `image` payloads carry `lens`: the lens the data came from, numbered from 1 (lens N is `camera=N` in VAPIX). Single-lens cameras send `"lens": 1`. Coordinates are in the view of that lens. `status` and `event` describe the device and have no `lens`.
+DataQ runs object detection on every lens the camera can analyse at the same time. Topics are the same for all lenses. The `detections`, `tracker`, `path`, `occupancy`, `geospace` and `image` payloads carry `lens`: the zero-based index of the lens the data came from. The first lens (`camera=1` in VAPIX, "Lens 1" in the web UI) is `"lens": 0`, and lens N is `"lens": N-1`. Single-lens cameras send `"lens": 0`. Coordinates are in the view of that lens. `status` and `event` describe the device and have no `lens`.
 
-On a camera with more than one lens, the object `id` is the camera's track id × 10 + the lens, so `"572"` is track 57 on lens 2. Ids are then unique across lenses. Single-lens cameras keep the camera's track ids.
+On a camera with more than one lens, the object `id` is the camera's track id × 10 + `lens`, so `"571"` is track 57 on `"lens": 1`, the second lens. Ids are then unique across lenses. Single-lens cameras keep the camera's track ids.
+
+Only payloads count from 0. Settings, the `lens?id=N` and `objectdetections?lens=N` endpoints, the status keys (`counter_N`, `humans_N`) and VAPIX number lenses from 1.
 
 ---
 
@@ -79,7 +81,7 @@ On a camera with more than one lens, the object `id` is the camera's track id ×
 
 ```jsonc
 {
-  "lens": 1,
+  "lens": 0,
   "list": [
     {
       "id": "abc123",
@@ -101,7 +103,7 @@ On a camera with more than one lens, the object `id` is the camera's track id ×
 
 | Field | Type | Description |
 |---|---|---|
-| `lens` | Integer | Lens of every object in `list` (top level) |
+| `lens` | Integer | Lens of every object in `list` (top level), from 0 |
 | `id` | String | Unique tracking ID |
 | `class` | String | Detected class label |
 | `confidence` | Integer | Confidence 0–100 of the last accepted detection |
@@ -126,7 +128,7 @@ A change to an ignored class sends one `active: false` update with the last visi
 ```jsonc
 {
   "id": "abc123",
-  "lens": 1,
+  "lens": 0,
   "class": "Human",
   "confidence": 87,
   "maxConfidence": 92,
@@ -154,7 +156,7 @@ A change to an ignored class sends one `active: false` update with the last visi
 | Field | Type | Description |
 |---|---|---|
 | `id` | String | Unique tracking ID |
-| `lens` | Integer | Lens the object is seen by |
+| `lens` | Integer | Lens the object is seen by, from 0 |
 | `class` | String | Detected class label |
 | `confidence` | Integer | Confidence 0–100 of the last accepted detection |
 | `maxConfidence` | Integer | Highest confidence of a frame that passed the scene’s confidence, area, size and class filters. The class filter uses the published label, including vehicle subtypes such as Car and Truck. Consumers can apply a confidence threshold to this field even when the object’s latest score has dropped. The peak survives a wake from `maxIdle` and a cut-off rebirth |
@@ -198,7 +200,7 @@ A change to an ignored class also ends the current path. If tracking resumes, th
   "maxSpeed": 4.1,
   "maxIdle": 0.5,
   "id": "abc123",
-  "lens": 1,
+  "lens": 0,
   "color": "Silver",
   "stitched": true,
   "anomaly": "Wrong way",
@@ -226,7 +228,7 @@ A change to an ignored class also ends the current path. If tracking resumes, th
 | `maxSpeed` | Float | Highest speed detected |
 | `maxIdle` | Float | Longest idle period in seconds |
 | `id` | String | Unique tracking ID |
-| `lens` | Integer | Lens the path was seen by. Paths are only stitched to paths of the same lens |
+| `lens` | Integer | Lens the path was seen by, from 0. Paths are only stitched to paths of the same lens |
 | `color`, `color2` | String | Primary/secondary color labels _(optional)_ |
 | `face` | Boolean | Face visible _(optional, humans only)_ |
 | `hat` | String | Hat type _(optional, humans only)_ |
@@ -254,7 +256,7 @@ Whole-frame fallback — published for each lens that has **no polygon areas con
     "Human": 3,
     "Car": 1
   },
-  "lens": 1,
+  "lens": 0,
   "timestamp": 1772276400318,
   "serial": "B8A44F7ADD87",
   "name": "Front entrance",
@@ -281,7 +283,7 @@ Per-area topic — published for **each configured polygon area** instead of the
     "Car": 0
   },
   "area": "Entrance",
-  "lens": 1,
+  "lens": 0,
   "timestamp": 1772276400318,
   "serial": "B8A44F7ADD87",
   "name": "Front entrance",
@@ -289,7 +291,7 @@ Per-area topic — published for **each configured polygon area** instead of the
 }
 ```
 
-`occupancy` contains all class labels that have been counted at least once in this area (zero values are included once a class has appeared). `area` is the user-defined name of the polygon zone, and `lens` the lens it was drawn on.
+`occupancy` contains all class labels that have been counted at least once in this area (zero values are included once a class has appeared). `area` is the user-defined name of the polygon zone, and `lens` the lens it was drawn on, from 0 (the area's `lens` in the occupancy settings counts from 1).
 
 ---
 
@@ -329,7 +331,7 @@ Additional fields are event-specific and come from the Axis event system.
   "age": 3.2,
   "idle": 0.0,
   "id": "abc123",
-  "lens": 1,
+  "lens": 0,
   "active": true,
   "confidence": 87,
   "maxConfidence": 92,
@@ -352,7 +354,7 @@ Resolution: **640×360** for 16:9 lenses. For other aspect ratios the smallest s
 
 ```jsonc
 {
-  "lens": 1,
+  "lens": 0,
   "rotation": 0,
   "aspect": "16:9",
   "timestamp": 1772276400318,
@@ -365,7 +367,7 @@ Resolution: **640×360** for 16:9 lenses. For other aspect ratios the smallest s
 
 | Field | Type | Description |
 |---|---|---|
-| `lens` | Integer | Lens the image is from |
+| `lens` | Integer | Lens the image is from, from 0 |
 | `rotation` | Integer | Rotation in degrees (0, 90, 180, 270) set in the lens's scene |
 | `aspect` | String | The lens's aspect ratio (e.g. `16:9`, `4:3`) |
 | `timestamp` | Float | Epoch milliseconds of capture |

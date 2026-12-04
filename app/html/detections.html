@@ -257,7 +257,7 @@ function showLensSettings() {
 async function changeLens() {
     showDetections([]);
     if (feed) feed.reset();
-    await DataQLens.load(app);
+    if (!await DataQLens.load(app)) return;
     showLensSettings();
     if (knownLabels.length) buildLabelSelector(knownLabels);
 }

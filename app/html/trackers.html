@@ -154,7 +154,7 @@ $(document).ready(function() {
 async function changeLens() {
 	showTrackers([]);
 	if (feed) feed.reset();
-	await DataQLens.load(app);
+	if (!await DataQLens.load(app)) return;
 	PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
 }
 

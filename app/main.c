@@ -180,8 +180,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
                  cJSON_GetObjectItem(tracker, "active")->type == cJSON_True : 0;
 
     // Each lens has its own geospace calibration
-    cJSON* lensItem = cJSON_GetObjectItem(tracker, "lens");
-    int lens = cJSON_IsNumber(lensItem) ? lensItem->valueint : 1;
+    int lens = Lens_Of_Payload(tracker);
 
     int confidence = Path_Tracker_Confidence(tracker);
     double age = cJSON_GetObjectItem(tracker, "age") ?
@@ -234,7 +233,7 @@ cJSON* ProcessPaths(cJSON* tracker) {
         cJSON_AddNumberToObject(path, "timestamp", birthTime);
         cJSON_AddNumberToObject(path, "dwell", birthDwell);
         cJSON_AddStringToObject(path, "id", id);
-        cJSON_AddNumberToObject(path, "lens", lens);
+        Lens_Add_To_Payload(path, lens);
 
         cJSON* face = cJSON_GetObjectItem(tracker, "face");
         if (face) cJSON_AddBoolToObject(path, "face", cJSON_IsTrue(face));
@@ -458,8 +457,8 @@ Check_Anomaly(cJSON* tracker) {
         is_vehicle = 1;
 
     // Each lens has its own anomaly areas and statistics
-    cJSON* lensItem = cJSON_GetObjectItem(tracker, "lens");
-    int lens = cJSON_IsNumber(lensItem) && Lens_Valid(lensItem->valueint) ? lensItem->valueint : 1;
+    int lens = Lens_Of_Payload(tracker);
+    if (!Lens_Valid(lens)) lens = 1;
 
     // Save stats: status group humans/vehicles for lens 1, humans_N/vehicles_N for lens N
     cJSON* activeCheck = cJSON_GetObjectItem(tracker, "active");
@@ -783,8 +782,8 @@ static void Trackers_Snapshot_Keep(cJSON *tracker) {
     cJSON_Delete(tracker);
 }
 
-/* {"list":[...]}: each object's latest tracker message from the lens (a message
- * without "lens" is lens 1). Caller frees with cJSON_free. */
+/* {"list":[...]}: each object's latest tracker message from the lens (lens N is
+ * "lens": N-1, a message without "lens" is lens 1). Caller frees with cJSON_free. */
 static char* Trackers_Snapshot_Print(int lens) {
     gint64 now = g_get_monotonic_time();
     cJSON *body = cJSON_CreateObject();
@@ -801,8 +800,7 @@ static char* Trackers_Snapshot_Print(int lens) {
             Trackers_Snapshot_Remove(i);
             continue;
         }
-        cJSON *lensItem = cJSON_GetObjectItem(trackers_snapshot[i].tracker, "lens");
-        if ((cJSON_IsNumber(lensItem) ? lensItem->valueint : 1) == lens)
+        if (Lens_Of_Payload(trackers_snapshot[i].tracker) == lens)
             cJSON_AddItemReferenceToArray(list, trackers_snapshot[i].tracker);
         i++;
     }
@@ -832,8 +830,7 @@ void Tracker_Data(cJSON *tracker, int timer) {
         MQTT_Publish_JSON(topic, tracker, 0, 0);
     }
 
-    cJSON* lensItem = cJSON_GetObjectItem(tracker, "lens");
-    int lens = cJSON_IsNumber(lensItem) ? lensItem->valueint : 1;
+    int lens = Lens_Of_Payload(tracker);
     if (publishGeospace && GeoSpace_Active(lens)) {
         cJSON* geoCx = cJSON_GetObjectItem(tracker, "cx");
         cJSON* geoCy = cJSON_GetObjectItem(tracker, "cy");
@@ -847,7 +844,7 @@ void Tracker_Data(cJSON *tracker, int timer) {
             cJSON* geospaceObject = cJSON_CreateObject();
             cJSON* geoId = cJSON_GetObjectItem(tracker, "id");
             if (geoId && geoId->valuestring) cJSON_AddStringToObject(geospaceObject, "id", geoId->valuestring);
-            cJSON_AddNumberToObject(geospaceObject, "lens", lens);
+            Lens_Add_To_Payload(geospaceObject, lens);
             if (geoActive) cJSON_AddItemToObject(geospaceObject, "active", cJSON_Duplicate(geoActive, 1));
             if (geo_ok) {
                 cJSON_AddNumberToObject(geospaceObject, "lat", round(lat * 1e6) / 1e6);
@@ -887,7 +884,7 @@ void Tracker_Data(cJSON *tracker, int timer) {
  * got its seq from, and another boot means another run of the app.
  * Publish_Path writes on the main loop and the FastCGI thread reads, under
  * the lock. Each lens keeps its own paths and seqs, polled with its lens;
- * a path without "lens" is lens 1.
+ * a path of lens N has "lens": N-1, and a path without "lens" is lens 1.
  */
 #define RECENT_PATHS_MAX 10   /* per lens */
 G_LOCK_DEFINE_STATIC(recent_paths);
@@ -896,8 +893,7 @@ static gint64 recent_paths_seq[LENS_MAX + 1];                 /* seq of the lens
 static gint64 recent_paths_boot = 0;             /* this run of the app: wall clock in us at the first poll */
 
 static void Recent_Paths_Add(cJSON *path) {
-    cJSON *lensItem = cJSON_GetObjectItem(path, "lens");
-    int lens = cJSON_IsNumber(lensItem) ? lensItem->valueint : 1;
+    int lens = Lens_Of_Payload(path);
     if (lens < 1 || lens > LENS_MAX)
         return;
     char *json = cJSON_PrintUnformatted(path);
@@ -1327,7 +1323,7 @@ static void publish_occupancy(const char* area_name, cJSON* counter, double now,
     cJSON* payload = cJSON_CreateObject();
     if (area_name)
         cJSON_AddStringToObject(payload, "area", area_name);
-    cJSON_AddNumberToObject(payload, "lens", lens);
+    Lens_Add_To_Payload(payload, lens);
     cJSON_AddItemToObject(payload, "occupancy", cJSON_Duplicate(counter, 1));
     cJSON_AddNumberToObject(payload, "timestamp", now);
     if (area_name)
@@ -1508,7 +1504,7 @@ void Detections_Data(cJSON *list, int lens) {
         if (cJSON_GetArraySize(list) > 0 || !lasty_detections_was_empty[lens]) {
             snprintf(topic, sizeof(topic), "detections/%s", ACAP_DEVICE_Prop("serial"));
             cJSON* payload = cJSON_CreateObject();
-            cJSON_AddNumberToObject(payload, "lens", lens);
+            Lens_Add_To_Payload(payload, lens);
             cJSON_AddItemReferenceToObject(payload, "list", list);
             MQTT_Publish_JSON(topic, payload, 0, 0);
             cJSON_Delete(payload);
@@ -1678,7 +1674,7 @@ static void Capture_And_Publish_Lens_Image(int lens) {
 
     /* Build payload — serial/name/location are added automatically by MQTT_Publish_JSON */
     cJSON *payload = cJSON_CreateObject();
-    cJSON_AddNumberToObject(payload, "lens",      lens);
+    Lens_Add_To_Payload(payload, lens);
     cJSON_AddNumberToObject(payload, "rotation",  (double)rotation);
     cJSON_AddStringToObject(payload, "aspect",    aspect);
     cJSON_AddNumberToObject(payload, "timestamp", ACAP_DEVICE_Timestamp());
@@ -2069,11 +2065,13 @@ int main(void) {
     }
 
     /* Stitch takes per-lens settings from Lens_Init, which applies every lens's
-     * settings before detection starts delivering frames */
+     * settings before detection starts delivering frames. The capacity is read
+     * once: detection must run on exactly the lenses that were configured. */
     Stitch_Init(Publish_Path);
-    Lens_Init(VOD_Lens_Capacity());
+    int lensCapacity = VOD_Lens_Capacity();
+    Lens_Init(lensCapacity);
 
-    if (ObjectDetection_Init(Detections_Data, Tracker_Data)) {
+    if (ObjectDetection_Init(Detections_Data, Tracker_Data, lensCapacity)) {
         int lenses[LENS_MAX];
         Lens_Set_Active(lenses, VOD_Lenses(lenses, LENS_MAX));
         ACAP_STATUS_SetBool("objectdetection", "connected", 1);

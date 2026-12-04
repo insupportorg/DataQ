@@ -202,6 +202,15 @@ $(document).ready(function() {
 /* Another lens: its own paths, boxes, video and stitch settings. Polling
  * starts again from every path the camera kept for that lens. */
 async function changeLens() {
+    restartLensPaths();
+    const lens = DataQLens.current();
+    if (!await DataQLens.load(app)) return;
+    if (DataQLens.current() !== lens) restartLensPaths();   /* back on the previous lens */
+    loadStitchSettings(app.settings.stitch);
+    PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
+}
+
+function restartLensPaths() {
     paths = [];
     pathSeq = -1;
     DrawPaths();
@@ -210,9 +219,6 @@ async function changeLens() {
         feed.reset();
         if (feed.source() === 'ws') catchUpPaths();
     }
-    await DataQLens.load(app);
-    loadStitchSettings(app.settings.stitch);
-    PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
 }
 
 $('#detections-table').on('click', 'tr', function() {
@@ -496,11 +502,22 @@ $('#stitchActive').on('change', function() {
     areaSelector.redraw();
     $("#settings-canvas").css("visibility", "hidden");
   }
-  // Immediately sync "active" property with backend
-  DataQLens.save({stitch: {active: shown}})
-    .done(function() { showToast("Stitch activation updated", "success"); })
-    .fail(function() { showToast("Failed to update stitch active", "danger"); });
+  // Immediately sync "active" property with backend. The camera replaces the
+  // whole stitch object, so send the lens's other stitch settings along.
+  saveStitch(Object.assign({}, app.settings.stitch, {active: shown}),
+             "Stitch activation updated", "Failed to update stitch active");
 });
+
+/* Saves the selected lens's stitch settings and keeps app.settings.stitch in step */
+function saveStitch(stitch, done, failed) {
+    const lens = DataQLens.current();
+    DataQLens.save({stitch: stitch})
+        .done(function() {
+            if (DataQLens.current() === lens) app.settings.stitch = stitch;
+            showToast(done, "success");
+        })
+        .fail(function() { showToast(failed, "danger"); });
+}
 
 
 $('#editStitchArea').click(function() {
@@ -526,7 +543,8 @@ $('#editStitchArea').click(function() {
 });
 
 $('#saveStitchSettings').click(function() {
-    let settings = {
+    // Keeps what this page does not edit (angle_threshold, allow_class_switch)
+    let settings = Object.assign({}, app.settings.stitch, {
         active: $('#stitchActive').is(':checked'),
         duration: parseInt($('#stitchDurationDropdown').val()),
         // angle_threshold is hidden/advanced
@@ -534,15 +552,13 @@ $('#saveStitchSettings').click(function() {
         y1: stitchArea.y1,
         x2: stitchArea.x2,
         y2: stitchArea.y2
-    };
+    });
     if (areaSelector) {
         areaSelector.show = false;
         areaSelector.redraw();
         $("#settings-canvas").css("visibility", "hidden");
     }
-    DataQLens.save({stitch: settings})
-        .done(function() { showToast("Stitch settings saved", "success"); })
-        .fail(function() { showToast("Failed to save stitch settings", "danger"); });
+    saveStitch(settings, "Stitch settings saved", "Failed to save stitch settings");
 });
 </script>
 </body>

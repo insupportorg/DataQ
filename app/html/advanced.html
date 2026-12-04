@@ -454,7 +454,7 @@ function showLensSettings() {
 async function changeLens() {
     paths = [];
     DrawPaths();
-    await DataQLens.load(appData);
+    if (!await DataQLens.load(appData)) return;
     showLensSettings();
 }
 

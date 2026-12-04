@@ -519,7 +519,7 @@ function useLensAnomaly() {
 // Another lens: its own areas, settings, statistics and video
 async function changeLens() {
   selectedType = null; selectedIndex = -1; isDragging = false; dragHandle = null;
-  await DataQLens.load(window.app);
+  if (!await DataQLens.load(window.app)) return;
   useLensAnomaly();
   if (document.getElementById('pageToggle').checked)
     PlayVideo(DataQLens.aspect(), window.app.settings.scene.rotation || 0);

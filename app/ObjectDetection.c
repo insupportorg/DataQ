@@ -594,7 +594,7 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
 	cJSON_AddNumberToObject(obj, "speed", entry->speed);
 	cJSON_AddNumberToObject(obj, "maxSpeed", entry->maxSpeed);
     cJSON_AddStringToObject(obj, "id", entry->id);
-    cJSON_AddNumberToObject(obj, "lens", entry->lens > 0 ? entry->lens : 1);
+    Lens_Add_To_Payload(obj, entry->lens > 0 ? entry->lens : 1);
     cJSON_AddBoolToObject(obj, "active", event != TRACKER_EXIT);
     for (size_t a = 0; a < entry->num_attributes; ++a) {
         if (strlen(entry->attributes[a].name) && strlen(entry->attributes[a].value)) {
@@ -1081,20 +1081,22 @@ gboolean update_trackers(gpointer user_data) {
     return TRUE;
 }
 
-int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_Callback tracker) {
+int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_Callback tracker, int lenses) {
     /* Predictions are device-wide and configured in lens 1's scene. */
     cJSON* scene = Lens_Get(1, "scene");
     int allow_predictions = cJSON_IsFalse(cJSON_GetObjectItem(scene, "tracker_confidence"));
     cJSON_Delete(scene);
-    g_mutex_lock(&detection_mutex);
     LOG_TRACE("%s: Entry\n",__func__);
+    g_mutex_lock(&detection_mutex);
     detectionsCallback = detections;
     trackerCallback = tracker;
+    g_mutex_unlock(&detection_mutex);
 
-    if (VOD_Init(VOD_Data, NULL, allow_predictions) != 0) {
+    /* Not under detection_mutex: VOD_Data of the lenses already subscribed
+     * takes it while the next lenses subscribe, which can take long. */
+    if (VOD_Init(VOD_Data, NULL, allow_predictions, lenses) != 0) {
         LOG_WARN("%s: Object detection service failed\n", __func__);
         LOG_TRACE("%s: Exit\n",__func__);
-        g_mutex_unlock(&detection_mutex);
         return 0;
     }
 
@@ -1119,9 +1121,8 @@ int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_C
     LOG_TRACE("%s: Storing %d labels in status\n", __func__, cJSON_GetArraySize(labels));
     ACAP_STATUS_SetObject("detections", "labels", labels);
     cJSON_Delete(labels);
-    g_timeout_add_seconds(1, update_trackers, NULL);	
+    g_timeout_add_seconds(1, update_trackers, NULL);
     LOG_TRACE("%s: Exit\n",__func__);
-    g_mutex_unlock(&detection_mutex);
 
     return 1;
 }

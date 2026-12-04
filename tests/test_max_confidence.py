@@ -3,7 +3,7 @@
 Runs the production VOD_Data and update_trackers on a fake clock with a minimal GLib, and reads
 the tracker messages they publish.
 """
-from native_harness import APP, function, run
+from native_harness import APP, LENS_PAYLOAD, function, run
 
 source = (APP / "ObjectDetection.c").read_text(encoding="utf-8-sig")
 start_marker = "#define LOG_TRACE(fmt, args...) {}"
@@ -138,7 +138,7 @@ static void g_mutex_lock(GMutex *m) { CHECK(!m->locked); m->locked = 1; }
 static void g_mutex_unlock(GMutex *m) { CHECK(m->locked); m->locked = 0; }
 static void g_main_context_invoke(void *context, GSourceFunc function, gpointer data) { (void)context; function(data); }
 static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return NULL; }
-''' + body + r'''
+''' + LENS_PAYLOAD + body + r'''
 
 static cJSON *PathCache;
 static double ACAP_DEVICE_Timestamp(void) { return fake_now; }
@@ -463,7 +463,7 @@ int main(void) {
     CHECK(cJSON_GetObjectItem(path, "timestamp")->valuedouble == fast + 30100);
     CHECK(cJSON_GetObjectItem(path, "bx")->valueint == 525);
     CHECK(cJSON_GetObjectItem(path, "confidence")->valueint == 70);
-    CHECK(cJSON_GetObjectItem(path, "lens")->valueint == 1);   /* from the tracker message */
+    CHECK(cJSON_GetObjectItem(path, "lens")->valueint == 0);   /* lens 1, from the tracker message */
     cJSON_Delete(completed_paths);
     cJSON_Delete(PathCache);
 

@@ -64,16 +64,28 @@ static void expect(int lens, const char *key, const char *json) {
     cJSON_Delete(value);
 }
 int main(void) {
-    app = cJSON_Parse("{\"settings\":{\"scene\":{\"confidence\":30},\"anomaly\":{},"
+    app = cJSON_Parse("{\"settings\":{\"scene\":{\"confidence\":30,\"rotation\":90,\"cog\":2},\"anomaly\":{},"
                       "\"stitch\":{},\"matrix\":[],\"markers\":[],\"lenses\":[]}}");
     ACAP_UpdateCallback = Lens_Settings_Updated;
     Lens_Init(2);
     assert(resets[1] == 1 && resets[2] == 1);
+    /* Lens 2 takes lens 1's filters, not how lens 1 is mounted */
+    expect(2, "scene", "{\"confidence\":30,\"rotation\":0,\"cog\":1,\"aoi_polygon\":[],\"exclusions\":[]}");
+
+    /* A failed save of the settings endpoint changes nothing */
+    writable = 0;
+    assert(post(NULL, "{\"scene\":{\"confidence\":70}}") == 500);
+    expect(1, "scene", "{\"confidence\":30,\"rotation\":90,\"cog\":2}");
+    assert(resets[1] == 1);
+    writable = 1;
+
     assert(post(NULL, "{\"scene\":{\"confidence\":60},\"matrix\":[1,0,0,0,1,0,0,0,1]}") == 200);
     assert(resets[1] == 2 && resets[2] == 1 && matrix_size[1] == 9);
+    expect(1, "scene", "{\"confidence\":60}");
     cJSON *saved_lens = cJSON_GetArrayItem(cJSON_GetObjectItem(disk, "lenses"), 0);
     cJSON *saved_scene = cJSON_GetObjectItem(saved_lens, "scene");
     assert(cJSON_GetObjectItem(saved_scene, "confidence")->valueint == 30);
+    assert(cJSON_GetObjectItem(saved_scene, "rotation")->valueint == 0);
 
     assert(post("2", "{\"anomaly\":{\"threshold\":1}}") == 200);
     cJSON *snapshot = Lens_Get(2, "anomaly");

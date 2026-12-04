@@ -46,8 +46,7 @@ static GMutex stitch_mutex;
 static GList* held_paths = NULL;
 
 static int path_lens(cJSON* path) {
-    cJSON* lens = cJSON_GetObjectItem(path, "lens");
-    int n = lens ? lens->valueint : 1;
+    int n = Lens_Of_Payload(path);
     return (n >= 1 && n <= LENS_MAX) ? n : 1;
 }
 
@@ -510,8 +509,18 @@ void Stitch_Path(cJSON* path) {
     g_mutex_unlock(&stitch_mutex);
 }
 
-int  Stitch_Settings(int lens, cJSON* settings) {
-    if(!settings || lens < 1 || lens > LENS_MAX) return 0;
+typedef struct {
+    int lens;
+    stitch_config_t cfg;
+} stitch_update_t;
+
+/* Runs on the main loop, like Stitch_Path and publish_timeout_cb. So a held path's
+ * timeout is never dispatching while its path is published and freed here, held
+ * paths are published from one thread only, and Stitch_Path reads a lens's config
+ * on the thread that changes it. */
+static gboolean stitch_apply_settings(gpointer data) {
+    stitch_update_t* update = (stitch_update_t*)data;
+    int lens = update->lens;
 
     g_mutex_lock(&stitch_mutex);
 
@@ -541,8 +550,27 @@ int  Stitch_Settings(int lens, cJSON* settings) {
         node = next;
     }
 
-    // Update settings
     stitch_config_t* cfg = &stitch_cfg[lens];
+    *cfg = update->cfg;
+
+    g_mutex_unlock(&stitch_mutex);
+
+    LOG("Stitch settings updated for lens %d: active=%d, area=[%d,%d,%d,%d], duration=%d, angle=%0.1f, allow_class_switch=%d\n",
+        lens, cfg->active, cfg->x1, cfg->y1, cfg->x2, cfg->y2, cfg->duration, cfg->angle_threshold, cfg->allow_class_switch);
+
+    free(update);
+    return G_SOURCE_REMOVE;
+}
+
+/* Callable from any thread: settings change on the FastCGI thread. The new
+ * settings take effect on the main loop, at once when called from the main thread. */
+int  Stitch_Settings(int lens, cJSON* settings) {
+    if(!settings || lens < 1 || lens > LENS_MAX) return 0;
+
+    stitch_update_t* update = malloc(sizeof(stitch_update_t));
+    if (!update) return 0;
+    update->lens = lens;
+    stitch_config_t* cfg = &update->cfg;
     cfg->active = cJSON_GetObjectItem(settings,"active")?cJSON_GetObjectItem(settings,"active")->type==cJSON_True?1:0:0;
     cfg->duration = cJSON_GetObjectItem(settings,"duration")?cJSON_GetObjectItem(settings,"duration")->valueint:5;
     cfg->x1 = cJSON_GetObjectItem(settings,"x1")?cJSON_GetObjectItem(settings,"x1")->valueint:250;
@@ -554,11 +582,7 @@ int  Stitch_Settings(int lens, cJSON* settings) {
     cfg->allow_class_switch = cJSON_GetObjectItem(settings,"allow_class_switch")?
         cJSON_GetObjectItem(settings,"allow_class_switch")->type==cJSON_True?1:0:0;
 
-    g_mutex_unlock(&stitch_mutex);
-
-    LOG("Stitch settings updated for lens %d: active=%d, area=[%d,%d,%d,%d], duration=%d, angle=%0.1f, allow_class_switch=%d\n",
-        lens, cfg->active, cfg->x1, cfg->y1, cfg->x2, cfg->y2, cfg->duration, cfg->angle_threshold, cfg->allow_class_switch);
-
+    g_main_context_invoke(NULL, stitch_apply_settings, update);
     return 1;
 }
 

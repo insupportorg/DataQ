@@ -29,8 +29,9 @@
  *       lens:       function () { return 1; }   // optional: the lens shown (multilens cameras)
  *   }).start();
  *
- * With opts.lens, WebSocket messages of other lenses are dropped (a payload
- * without "lens" is lens 1) and poll URLs get &lens=N. After the page changes
+ * With opts.lens, WebSocket messages of other lenses are dropped (payloads
+ * number lenses from 0: lens N is "lens": N-1, and a payload without "lens"
+ * is lens 1) and poll URLs get &lens=N. After the page changes
  * the lens, reset() drops polls in flight and starts polling the new lens.
  *
  * onSource runs before the new source delivers anything. The new source may
@@ -362,7 +363,7 @@ function LiveFeed(app, opts) {
         var payload;
         try { payload = JSON.parse(message.payloadString); } catch (e) { return; }
         if (!payload) return;
-        if (opts.lens && (parseInt(payload.lens, 10) || 1) !== opts.lens()) return;   /* another lens */
+        if (opts.lens && (parseInt(payload.lens, 10) || 0) + 1 !== opts.lens()) return;   /* another lens */
         onMessage(payload);
     }
 

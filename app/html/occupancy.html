@@ -782,7 +782,9 @@ async function changeLens() {
     liveDetections = [];
     updateHint();
     renderAreaList();
-    await DataQLens.load(app);
+    const lens = DataQLens.current();
+    if (!await DataQLens.load(app)) return;
+    if (DataQLens.current() !== lens) renderAreaList();   /* back on the previous lens */
     PlayVideo(DataQLens.aspect(), app.settings.scene.rotation);
 }
 

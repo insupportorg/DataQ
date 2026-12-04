@@ -1,5 +1,5 @@
 """Tracker and path data for the web UI's HTTP polling fallback. python tests/test_overlay_snapshots.py"""
-from native_harness import APP, function, run
+from native_harness import APP, LENS_PAYLOAD, function, run
 
 source = (APP / "main.c").read_text(encoding="utf-8-sig")
 
@@ -45,19 +45,19 @@ static gint64 g_get_monotonic_time(void) { return clock_us; }
 static gint64 wall_us = 1700000000LL * G_USEC_PER_SEC;
 static gint64 g_get_real_time(void) { return wall_us; }
 #define LENS_MAX 8
-''' + trackers + paths + r'''
+''' + LENS_PAYLOAD + trackers + paths + r'''
 
 static int allocations = 0;
 static void* counting_malloc(size_t size) { allocations++; return malloc(size); }
 static void counting_free(void *p) { if (p) allocations--; free(p); }
 
-/* lens 0: a message without "lens" */
+/* lens 0: a message without "lens". Payloads number lenses from 0: lens N is "lens": N-1 */
 static void keep_lens(const char *id, int active, int x, int lens) {
     cJSON *t = cJSON_CreateObject();
     if (id) cJSON_AddStringToObject(t, "id", id);
     cJSON_AddBoolToObject(t, "active", active);
     cJSON_AddNumberToObject(t, "x", x);
-    if (lens) cJSON_AddNumberToObject(t, "lens", lens);
+    if (lens) cJSON_AddNumberToObject(t, "lens", lens - 1);
     Trackers_Snapshot_Keep(t);
 }
 static void keep(const char *id, int active, int x) { keep_lens(id, active, x, 0); }
@@ -84,11 +84,11 @@ static const char* poll_trackers_lens(int lens) {
 }
 static const char* poll_trackers(void) { return poll_trackers_lens(1); }
 
-/* lens 0: a path without "lens" */
+/* lens 0: a path without "lens"; lens N has "lens": N-1 */
 static void publish_lens(int n, int lens) {
     cJSON *p = cJSON_CreateObject();
     cJSON_AddNumberToObject(p, "n", n);
-    if (lens) cJSON_AddNumberToObject(p, "lens", lens);
+    if (lens) cJSON_AddNumberToObject(p, "lens", lens - 1);
     Recent_Paths_Add(p);
     cJSON_Delete(p);
 }

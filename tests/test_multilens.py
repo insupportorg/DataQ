@@ -1,8 +1,8 @@
 """Each lens of a multilens camera is tracked, stitched and counted on its own. python tests/test_multilens.py
 
-Lens ids themselves (track id * 10 + lens) are covered by test_vod_drop.py.
+Lens ids themselves (track id * 10 + lens - 1) are covered by test_vod_drop.py.
 """
-from native_harness import APP, GLIB_STUBS, function, run
+from native_harness import APP, GLIB_STUBS, LENS_PAYLOAD, function, run
 
 PREAMBLE = r'''
 #include <math.h>
@@ -19,7 +19,7 @@ PREAMBLE = r'''
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
-''' + GLIB_STUBS
+''' + GLIB_STUBS + LENS_PAYLOAD
 
 # ---------------------------------------------------------------------------
 # ObjectDetection: a frame of one lens never touches another lens's objects,
@@ -38,7 +38,8 @@ run(PREAMBLE + r'''
 static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return NULL; }
 ''' + body + r'''
 
-/* What reached main.c: "D<lens>:id,id, " per list, "T<lens>:<id><+ move|- exit|~ repeat> " per tracker */
+/* What reached main.c: "D<lens>:id,id, " per list, "T<lens>:<id><+ move|- exit|~ repeat> " per tracker.
+ * A tracker carries "lens": lens - 1, as every payload does. */
 static char seen[4096];
 static int has(const char *text) { return strstr(seen, text) != NULL; }
 static void on_detections(cJSON *list, int lens) {
@@ -56,7 +57,7 @@ static void on_detections(cJSON *list, int lens) {
 static void on_tracker(cJSON *tracker, int timer) {
     char entry[64];
     cJSON *lens = cJSON_GetObjectItem(tracker, "lens");
-    snprintf(entry, sizeof(entry), "T%d:%s%s ", lens ? lens->valueint : 0,
+    snprintf(entry, sizeof(entry), "T%d:%s%s ", lens ? lens->valueint + 1 : 0,
              cJSON_GetObjectItem(tracker, "id")->valuestring,
              timer ? "~" : cJSON_IsTrue(cJSON_GetObjectItem(tracker, "active")) ? "+" : "-");
     strcat(seen, entry);
@@ -99,41 +100,41 @@ int main(void) {
                  "{\"x\":500,\"y\":1000},{\"x\":0,\"y\":1000}]}");
     CHECK(fabs(g_lens[1].aspect - 16.0 / 9.0) < 1e-9 && fabs(g_lens[2].aspect - 4.0 / 3.0) < 1e-9);
 
-    frame(1, t, "571", 700);                         /* right half: lens 1 has no AOI */
-    CHECK(has("D1:571, ") && has("T1:571+ "));
-    frame(2, t + 100, "572", 700);                   /* right half: outside lens 2's AOI */
+    frame(1, t, "570", 700);                         /* right half: lens 1 has no AOI */
+    CHECK(has("D1:570, ") && has("T1:570+ "));
+    frame(2, t + 100, "571", 700);                   /* right half: outside lens 2's AOI */
     CHECK(strcmp(seen, "D2: ") == 0);                /* neither listed nor tracked, nor lens 1's object */
-    frame(2, t + 200, "582", 100);                   /* left half: inside it */
-    CHECK(has("D2:582, ") && has("T2:582+ ") && !has("571"));
+    frame(2, t + 200, "581", 100);                   /* left half: inside it */
+    CHECK(has("D2:581, ") && has("T2:581+ ") && !has("570"));
 
     /* An empty frame of one lens does not end or list another lens's objects */
     empty_frame(2, t + 300);
-    CHECK(has("D2:582, ") && !has("571") && !has("T"));
+    CHECK(has("D2:581, ") && !has("570") && !has("T"));
     empty_frame(1, t + 400);
-    CHECK(has("D1:571, ") && !has("582") && !has("T"));
-    frame(1, t + 500, "571", 800);                   /* moves: still the same lens-1 track */
-    CHECK(has("D1:571, ") && has("T1:571+ ") && !has("582"));
+    CHECK(has("D1:570, ") && !has("581") && !has("T"));
+    frame(1, t + 500, "570", 800);                   /* moves: still the same lens-1 track */
+    CHECK(has("D1:570, ") && has("T1:570+ ") && !has("581"));
 
     /* Editing lens 2's scene ends lens 2's objects only */
     configure(2, "{\"confidence\":60}");
-    CHECK(has("T2:582- ") && !has("571"));
-    frame(2, t + 600, "572", 700);                   /* lens 2's new scene has no AOI */
-    CHECK(has("T2:572+ ") && !has("571"));
+    CHECK(has("T2:581- ") && !has("570"));
+    frame(2, t + 600, "571", 700);                   /* lens 2's new scene has no AOI */
+    CHECK(has("T2:571+ ") && !has("570"));
 
     /* The repeat timer serves every lens, each message with its own lens */
     fake_now = t + 3000;
     seen[0] = 0;
     update_trackers(NULL);
-    CHECK(has("T1:571~ ") && has("T2:572~ "));
+    CHECK(has("T1:570~ ") && has("T2:571~ "));
 
     /* A reset ends the objects of every lens */
     seen[0] = 0;
     ObjectDetection_Reset();
-    CHECK(has("T1:571- ") && has("T2:572- "));
+    CHECK(has("T1:570- ") && has("T2:571- "));
 
     /* No lens 0 or past the maximum */
-    frame(0, t + 4000, "570", 100);
-    frame(VOD_MAX_LENSES + 1, t + 4000, "579", 100);
+    frame(0, t + 4000, "50", 100);
+    frame(VOD_MAX_LENSES + 1, t + 4000, "51", 100);
     CHECK(seen[0] == 0);
 
     puts("PASS: per-lens caches, scenes, empty frames, resets and repeats.");
@@ -158,6 +159,18 @@ static guint g_timeout_add_seconds(guint seconds, GSourceFunc function, gpointer
     (void)seconds; (void)function; (void)data; return ++timeouts;
 }
 static gboolean g_source_remove_by_user_data(gpointer data) { (void)data; return TRUE; }
+/* off_main: called from another thread, so the main loop runs the function later */
+static int off_main = 0;
+static GSourceFunc deferred_function = NULL;
+static gpointer deferred_data = NULL;
+static void invoke_on_main(void *context, GSourceFunc function, gpointer data) {
+    (void)context;
+    if (!off_main) { function(data); return; }
+    CHECK(!deferred_function);
+    deferred_function = function;
+    deferred_data = data;
+}
+#define g_main_context_invoke invoke_on_main
 ''' + stitch + r'''
 
 static cJSON *published[8];
@@ -165,13 +178,13 @@ static int count = 0;
 static void publish(cJSON *path) { CHECK(count < 8); published[count++] = path; }
 
 /* A walk along y = 500 from x0 to x1 in three points, from second t0 to t0 + 2.
- * lens 0: a path without "lens" */
+ * lens 0: a path without "lens"; lens N has "lens": N-1 */
 static cJSON* walk(int lens, int x0, int x1, double t0) {
     cJSON *path = cJSON_CreateObject();
     cJSON_AddStringToObject(path, "class", "Human");
     cJSON_AddNumberToObject(path, "confidence", 80);
     cJSON_AddNumberToObject(path, "timestamp", t0 * 1000);
-    if (lens) cJSON_AddNumberToObject(path, "lens", lens);
+    if (lens) cJSON_AddNumberToObject(path, "lens", lens - 1);
     cJSON *points = cJSON_AddArrayToObject(path, "path");
     for (int i = 0; i < 3; i++) {
         cJSON *point = cJSON_CreateObject();
@@ -183,7 +196,7 @@ static cJSON* walk(int lens, int x0, int x1, double t0) {
     }
     return path;
 }
-static int lens_of(cJSON *path) { cJSON *lens = cJSON_GetObjectItem(path, "lens"); return lens ? lens->valueint : 1; }
+static int lens_of(cJSON *path) { cJSON *lens = cJSON_GetObjectItem(path, "lens"); return lens ? lens->valueint + 1 : 1; }
 
 int main(void) {
     stitch_publish = publish;
@@ -220,10 +233,24 @@ int main(void) {
 
     Stitch_Settings(1, settings);
     CHECK(count == 4 && held_paths == NULL);
+
+    /* Settings saved on the FastCGI thread wait for the main loop. A hold timeout
+     * dispatched first still owns its path; the settings then find nothing to release. */
+    Stitch_Path(walk(1, 100, 400, 50));
+    CHECK(count == 4 && g_list_length(held_paths) == 1);
+    off_main = 1;
+    CHECK(Stitch_Settings(1, right));
+    off_main = 0;
+    CHECK(deferred_function && count == 4 && g_list_length(held_paths) == 1 && stitch_cfg[1].x1 == 250);
+    publish_timeout_cb(held_paths->data);
+    CHECK(count == 5 && held_paths == NULL);
+    deferred_function(deferred_data);
+    CHECK(count == 5 && held_paths == NULL && stitch_cfg[1].x1 == 800);
+
     for (int i = 0; i < count; i++) cJSON_Delete(published[i]);
     cJSON_Delete(settings);
     cJSON_Delete(right);
-    puts("PASS: stitch holds, matches and releases paths per lens.");
+    puts("PASS: stitch holds, matches and releases paths per lens, and applies settings on the main loop.");
     return 0;
 }
 ''', sources=("cJSON.c",))
@@ -259,13 +286,13 @@ static guint g_timeout_add_seconds(guint seconds, GSourceFunc function, gpointer
 }
 static gboolean g_source_remove(guint id) { (void)id; return TRUE; }
 
-/* "<topic>@<lens>=<counter> " per publish, "<key>=<counter> " per status update */
+/* "<topic>@<lens>=<counter> " per publish (the payload has "lens": lens - 1), "<key>=<counter> " per status update */
 static char published[2048], status[2048];
 static void MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
     (void)qos; (void)retained;
     char *counter = cJSON_PrintUnformatted(cJSON_GetObjectItem(payload, "occupancy"));
     char entry[256];
-    snprintf(entry, sizeof(entry), "%s@%d=%s ", topic, cJSON_GetObjectItem(payload, "lens")->valueint, counter);
+    snprintf(entry, sizeof(entry), "%s@%d=%s ", topic, cJSON_GetObjectItem(payload, "lens")->valueint + 1, counter);
     strcat(published, entry);
     cJSON_free(counter);
 }

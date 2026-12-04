@@ -1,5 +1,5 @@
 """A path's confidence is its highest during tracking. python tests/test_path_confidence.py"""
-from native_harness import APP, function, run
+from native_harness import APP, LENS_PAYLOAD, function, run
 
 main = (APP / "main.c").read_text(encoding="utf-8-sig")
 paths = "\n".join(function(main, signature) for signature in (
@@ -29,7 +29,7 @@ int GeoSpace_transform(int lens, int x, int y, double *lat, double *lon) { (void
 double ACAP_DEVICE_Timestamp(void) { return 5000; }
 cJSON* PathCache;
 static int stitch_allow_class_switch = 0;
-''' + paths + "\n" + merge + r'''
+''' + LENS_PAYLOAD + paths + "\n" + merge + r'''
 
 /* maxConfidence < 0: a message without it */
 static const char *tracker_class = "Human";

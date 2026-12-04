@@ -140,11 +140,15 @@ cJSON* ACAP_Init(const char* package, ACAP_Config_Update callback) {
                         /* Default is null or non-object — replace entirely */
                         cJSON_ReplaceItemInObject(settings, prop->string, cJSON_Duplicate(prop, 1));
                     } else {
-                        /* Default is also an object — merge sub-keys */
+                        /* Default is also an object — merge sub-keys. Keep saved sub-keys the
+                         * defaults lack (anomaly areas, scene cutoff): the settings endpoint
+                         * saves whole objects, so they were live before the restart. */
                         cJSON* subprop = prop->child;
                         while (subprop) {
                             if (cJSON_GetObjectItem(settingsProp, subprop->string))
                                 cJSON_ReplaceItemInObject(settingsProp, subprop->string, cJSON_Duplicate(subprop, 1));
+                            else
+                                cJSON_AddItemToObject(settingsProp, subprop->string, cJSON_Duplicate(subprop, 1));
                             subprop = subprop->next;
                         }
                     }
@@ -265,18 +269,36 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
 
         ACAP_Settings_Lock();
         cJSON* settings = cJSON_GetObjectItem(app, "settings");
-        cJSON* param = params->child;
-        while (param) {
-            if (cJSON_GetObjectItem(settings, param->string)) {
-                cJSON_ReplaceItemInObject(settings, param->string, cJSON_Duplicate(param, 1));
-                if (ACAP_UpdateCallback)
-                    ACAP_UpdateCallback(param->string, cJSON_GetObjectItem(settings, param->string));
+        /* Stage the edit and save it first, so a failed save leaves the running
+         * configuration as it was (as Lens.c lens_save does) */
+        cJSON* staged = cJSON_Duplicate(settings, 1);
+        int saved = 0;
+        if (staged) {
+            cJSON* param = params->child;
+            while (param) {
+                if (cJSON_GetObjectItem(staged, param->string))
+                    cJSON_ReplaceItemInObject(staged, param->string, cJSON_Duplicate(param, 1));
+                param = param->next;
             }
-            param = param->next;
+            saved = ACAP_FILE_Write("localdata/settings.json", staged);
         }
-
+        if (saved) {
+            cJSON* param = params->child;
+            while (param) {
+                /* Move the saved item in: no allocation after the disk write */
+                cJSON* value = cJSON_DetachItemFromObject(staged, param->string);
+                cJSON* old = cJSON_GetObjectItem(settings, param->string);
+                if (value && old && cJSON_ReplaceItemViaPointer(settings, old, value)) {
+                    if (ACAP_UpdateCallback)
+                        ACAP_UpdateCallback(param->string, value);
+                } else {
+                    cJSON_Delete(value);
+                }
+                param = param->next;
+            }
+        }
+        cJSON_Delete(staged);
         cJSON_Delete(params);
-        int saved = ACAP_FILE_Write("localdata/settings.json", settings);
         ACAP_Settings_Unlock();
         if (!saved) {
             ACAP_HTTP_Respond_Error(response, 500, "Failed to save settings");
