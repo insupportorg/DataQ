@@ -12,6 +12,7 @@
     <script src="js/paho-mqtt-min.js"></script>
     <script src="js/areaselect.js"></script>
     <script src="js/livefeed.js"></script>
+    <script src="js/lens.js"></script>
     <style>
         #detections-table tr {
             cursor: pointer;
@@ -50,12 +51,15 @@
             <div class="col-12">
                 <div class="card">
                     <div class="card-header d-flex justify-content-between align-items-center">
-                        <div class="publish-control">
-                            <label class="switch">
-                                <input type="checkbox" id="pageToggle">
-                                <span class="slider round"></span>
-                            </label>
-                            <span class="switch-label">Publish Paths</span>
+                        <div class="d-flex align-items-center gap-3">
+                            <div class="publish-control">
+                                <label class="switch">
+                                    <input type="checkbox" id="pageToggle">
+                                    <span class="slider round"></span>
+                                </label>
+                                <span class="switch-label">Publish Paths</span>
+                            </div>
+                            <div id="lensSelect" style="display:none"></div>
                         </div>
                         <div id="connectionStatus" class="connection-status">
                             <span id="statusMessage">Connected</span>
@@ -146,20 +150,18 @@ $(document).ready(function() {
         url: 'app',
         dataType: 'json',
         cache: false,
-        success: function(data) {
+        success: async function(data) {
             app = data;
             document.title = app.manifest.acapPackageConf.setup.friendlyName;
             $('.sidebar-heading').text(app.manifest.acapPackageConf.setup.friendlyName);
-            const aspectRatio = app.device.aspect || '16:9';
-            const [aspectWidth, aspectHeight] = aspectRatio.split(':').map(Number);
-            const paddingPercentage = (aspectHeight / aspectWidth) * 100;
             const content = document.getElementById('locationContent');
 
+            DataQLens.init(app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
+            await DataQLens.load(app);
             loadStitchSettings(app.settings.stitch);
 
-            $('.video-panel').css('padding-top', `${paddingPercentage}%`);
-            PlayVideo(aspectRatio, app.settings.scene.rotation );
-            paths = (app.status.detections && app.status.detections.paths) || [];
+            PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
+            paths = ((app.status.detections && app.status.detections.paths) || []).filter(DataQLens.matches);
             DrawPaths();
 
             /* New paths come from MQTT over WebSocket when possible, else HTTP polling */
@@ -170,11 +172,12 @@ $(document).ready(function() {
                 setVisible: function(on) { content.classList.toggle('hidden', !on); },
                 pollUrl: pathsUrl,
                 pollMs: 1000,
+                lens: DataQLens.current,
                 onPoll: function(data) {
-                    if (!data || !Array.isArray(data.list)) return;
+                    if (!data || !Array.isArray(data.list) || !DataQLens.polled(data)) return;
                     pathSeq = data.seq;
                     pathBoot = data.boot;
-                    addPaths(data.list, data.all);
+                    addPaths(data.list.filter(DataQLens.polled), data.all);
                 },
                 onMessage: function(path) { addPaths([path], false); },
                 /* Paths are history, so a new source adds to them. Polling
@@ -195,6 +198,22 @@ $(document).ready(function() {
         }
     });
 });
+
+/* Another lens: its own paths, boxes, video and stitch settings. Polling
+ * starts again from every path the camera kept for that lens. */
+async function changeLens() {
+    paths = [];
+    pathSeq = -1;
+    DrawPaths();
+    if (boxPolling) { stopBoxes(); startBoxes(); }
+    if (feed) {
+        feed.reset();
+        if (feed.source() === 'ws') catchUpPaths();
+    }
+    await DataQLens.load(app);
+    loadStitchSettings(app.settings.stitch);
+    PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
+}
 
 $('#detections-table').on('click', 'tr', function() {
     const index = $(this).index();
@@ -267,17 +286,19 @@ function DrawPaths() {
 }
 
 function pathsUrl() {
-    return 'objectdetections?paths=' + pathSeq + '&boot=' + pathBoot;
+    return DataQLens.withLens('objectdetections?paths=' + pathSeq + '&boot=' + pathBoot);
 }
 
 /* The WebSocket only carries paths published after it took over: fetch the
  * ones since the last poll (or all kept, when never polled). Some of them may
  * come over the WebSocket too; addPaths skips those. */
 function catchUpPaths() {
+    var lens = DataQLens.current();
     $.ajax({ type: 'GET', url: pathsUrl(), dataType: 'json', cache: false, timeout: 5000,
         success: function(data) {
             if (!data || !Array.isArray(data.list) || feed.source() !== 'ws') return;
-            addPaths(data.list, false);
+            if (lens !== DataQLens.current() || !DataQLens.polled(data)) return;
+            addPaths(data.list.filter(DataQLens.polled), false);
         }
     });
 }
@@ -342,11 +363,11 @@ function pollBoxes() {
     if (!boxPolling) return;
     if (document.hidden) { scheduleBoxes(); return; }   /* no load while tab is hidden */
     var gen = boxGen;   /* a request from before a stop/start must not arm a second loop */
-    $.ajax({ type: 'GET', url: 'objectdetections?list=1', dataType: 'json', cache: false, timeout: 2000,
+    $.ajax({ type: 'GET', url: DataQLens.withLens('objectdetections?list=1'), dataType: 'json', cache: false, timeout: 2000,
         success: function(data) {
             if (gen !== boxGen) return;
             boxFailures = 0;
-            var fresh = data && data.age >= 0 && data.age <= BOX_MAX_AGE_MS;
+            var fresh = data && data.age >= 0 && data.age <= BOX_MAX_AGE_MS && DataQLens.polled(data);
             DrawBoxes(fresh && Array.isArray(data.list) ? data.list : []);
         },
         error: function() {
@@ -406,10 +427,11 @@ function PlayVideo(aspect, rotation) {
     if (location.protocol === 'https:')
         secureConnection = " secure=true"
     var player = '<media-stream-player hostname="' + window.location.hostname + '"'  + secureConnection
+                + DataQLens.cameraAttr()
                 + ' format="RTP_H264" compression="40" audio="0"'
                 + ' resolution="' + videoWidth + 'x' + videoHeight + '"'
                 + ' variant="basic" autoplay></media-stream-player>';
-    $("#video").append(player);
+    $("#video").empty().append(player);
 }
 
 function showToast(message, type = 'danger') {
@@ -475,14 +497,9 @@ $('#stitchActive').on('change', function() {
     $("#settings-canvas").css("visibility", "hidden");
   }
   // Immediately sync "active" property with backend
-  $.ajax({
-    type: "POST",
-    url: 'settings',
-    contentType: 'application/json',
-    data: JSON.stringify({stitch: {active: shown}}),
-    success: function() { showToast("Stitch activation updated", "success"); },
-    error: function() { showToast("Failed to update stitch active", "danger"); }
-  });
+  DataQLens.save({stitch: {active: shown}})
+    .done(function() { showToast("Stitch activation updated", "success"); })
+    .fail(function() { showToast("Failed to update stitch active", "danger"); });
 });
 
 
@@ -523,18 +540,9 @@ $('#saveStitchSettings').click(function() {
         areaSelector.redraw();
         $("#settings-canvas").css("visibility", "hidden");
     }
-    $.ajax({
-        type: "POST",
-        url: 'settings',
-        contentType: 'application/json',
-        data: JSON.stringify({stitch: settings}),
-        success: function() {
-            showToast("Stitch settings saved", "success");
-        },
-        error: function() {
-            showToast("Failed to save stitch settings", "danger");
-        }
-    });
+    DataQLens.save({stitch: settings})
+        .done(function() { showToast("Stitch settings saved", "success"); })
+        .fail(function() { showToast("Failed to save stitch settings", "danger"); });
 });
 </script>
 </body>

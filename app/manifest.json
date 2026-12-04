@@ -19,7 +19,8 @@
 				{"name": "mqtt","access": "admin","type": "fastCgi"},
 				{"name": "certs","access": "admin","type": "fastCgi"},
 				{"name": "objectdetections","access": "admin","type": "fastCgi"},
-				{"name": "geospace","access": "admin","type": "fastCgi"}
+				{"name": "geospace","access": "admin","type": "fastCgi"},
+				{"name": "lens","access": "admin","type": "fastCgi"}
 			]
 		}
     },

@@ -17,7 +17,7 @@ run(r'''
 #include <string.h>
 #include "cJSON.h"
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "Failed: %s at %d\n", #condition, __LINE__); exit(1); } } while (0)
-int GeoSpace_transform(int x, int y, double *lat, double *lon) { (void)x; (void)y; (void)lat; (void)lon; return 0; }
+int GeoSpace_transform(int lens, int x, int y, double *lat, double *lon) { (void)lens; (void)x; (void)y; (void)lat; (void)lon; return 0; }
 double ACAP_DEVICE_Timestamp(void) { return 5000; }
 cJSON* PathCache;
 ''' + helpers + r'''

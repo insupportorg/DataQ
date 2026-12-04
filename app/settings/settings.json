@@ -126,6 +126,7 @@
 		"areas": []
 	},
 	"anomaly": {},
+	"lenses": [],
 	"stitch": {
 		"active": true,
 		"x1": 250,

@@ -15,6 +15,7 @@ DataQ makes integration and solution development easier by publishing purpose-bu
 - Optimized data transformation
 - Real-time analytics processing
 - WYSIWYG. All video overlays are generated from data published on MQTT.
+- Multilens cameras: every lens is analysed, each with its own settings, and every message says which lens it is from.
 
 **Data Filters**
 - Data type publish
@@ -150,7 +151,8 @@ MQTT Heartbeat published every 15 minutes
 
 | Property   | Type / Format | Description & Usage |
 |------------|---------------|---------------------|
-| **id**     | `string` | Unique tracking ID assigned per object during its lifetime in the scene. Used as a primary key when correlating updates. |
+| **id**     | `string` | Unique tracking ID assigned per object during its lifetime in the scene. Used as a primary key when correlating updates. On multilens cameras it is the camera's track id × 10 + the lens. |
+| **lens**   | `int` | The lens the data is from, numbered from 1 (lens N is VAPIX `camera=N`). Always 1 on single-lens cameras. |
 | **type**   | `string` or `int` | Internal object type code (implementation detail). Typically maps to a `class` but may be model‑specific. Usually not needed unless doing low‑level integrations. |
 | **class**  | `string` | Semantic classification label (e.g., `"Person"`, `"Car"`, `"Bike"`, `"Bag"`). Primary field to identify object categories for business logic (counts, alerts, analytics). |
 | **active** | `boolean` | Indicates whether the object is currently visible/trackable. Useful for knowing when objects have exited the scene. |
@@ -174,6 +176,21 @@ MQTT Heartbeat published every 15 minutes
 | **name**   | `string` | Camera name or location identifier (e.g., `"LobbyCam1"`). Useful for human-readable references. |
 | **serial / device** | `string` | Unique hardware device identifier. Supports multi-camera/log correlation. |
 | **localTime** | `string` (timestamp, local timezone) | Human‑readable local time when the event occurred. Useful for logs, reports, and non‑technical stakeholders. |
+
+***
+
+## Multilens Cameras
+
+On multisensor and panoramic cameras DataQ runs object detection on every lens the camera can analyse at the same time (up to 8). The number of lenses is logged at startup and published as `lenses` in the `connect` message.
+
+- **Payloads:** `detections`, `tracker`, `path`, `occupancy`, `geospace` and `image` carry `lens`. Topics are unchanged. Coordinates are in the view of that lens.
+- **Ids:** with more than one lens, an object's `id` is the camera's track id × 10 + the lens (`"572"` is track 57 on lens 2), so ids never collide across lenses.
+- **Settings per lens:** each lens has its own scene (filters, area of interest, exclusions, perspective guard, rotation, COG), anomaly areas, stitch area and geospace calibration. Lens 1 keeps the settings DataQ had before, so an upgrade changes nothing for it. A lens that has not been configured starts with lens 1's filters and no areas.
+- **Occupancy:** each area belongs to the lens it was drawn on; areas saved before multilens support belong to lens 1. A lens without areas publishes its whole-frame count.
+- **Stitching** only joins paths seen by the same lens.
+- **Web UI:** every page with video has a lens selector (hidden on single-lens cameras). It switches the video, the overlays and the settings being edited. The choice carries over between pages, and `?lens=N` in the page address picks a lens. Tracker Predictions is one setting for the whole camera.
+
+The settings of lenses 2 and up are stored under `lenses` in the settings and served by the `lens` endpoint: `GET lens?id=N` returns that lens's `scene`, `anomaly`, `stitch`, `markers` and `matrix`, and `POST lens?id=N` (JSON) saves any of them.
 
 ***
 
@@ -314,6 +331,19 @@ For VMS (Video Management Systems), a stateful event "anomaly" will be fired and
 ***
 
 ## History
+
+### Unreleased
+
+**Multilens cameras** — DataQ now uses all lenses of multisensor cameras (see [Multilens Cameras](#multilens-cameras)):
+- One object detection subscription per lens, up to the number the camera can analyse at once (at most 8). Lens 1 failing is fatal as before; another lens failing is logged and skipped.
+- `lens` in the `detections`, `tracker`, `path`, `occupancy`, `geospace` and `image` payloads, and `lenses` in `connect`. One image is published per lens.
+- Object ids on multilens cameras are track id × 10 + lens. Single-lens cameras keep their ids.
+- Scene, anomaly, stitch and geospace settings per lens, through the new `lens` endpoint. Editing one lens restarts only that lens's trackers.
+- A lens selector on the Detections, Trackers, Paths, Occupancy, Anomaly, Geospace and Advanced pages, and the lens count on the start page. Each page now plays one video at a time; before, some pages could stack a second player.
+- Occupancy areas have a `lens` and count only that lens; up to 32 areas. Whole-frame counts per lens use the status keys `counter` (lens 1) and `counter_N`; anomaly statistics use `humans`/`vehicles` (lens 1) and `humans_N`/`vehicles_N`.
+- The HTTP polling fallback (`objectdetections?list=1`, `trackers=1`, `paths=`) takes `&lens=N`, and keeps the last 10 paths of each lens.
+- Fixed in passing: empty scenes were requested with a function pointer instead of `true`; a failed VOD version query unlocked its mutex twice; the label filter pointed into settings that a later save could free.
+- **Upgrade note:** single-lens cameras behave as before apart from the new `"lens": 1`. Lens N is assumed to be VOD channel N−1 and VAPIX `camera=N`; this mapping still has to be confirmed on a multisensor camera.
 
 ### 3.3.1-ins
 

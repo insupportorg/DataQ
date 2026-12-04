@@ -11,6 +11,7 @@
   <script src="js/bootstrap.bundle.min.js"></script>
   <script src="js/media-stream-player.min.js"></script>
   <script src="js/paho-mqtt-min.js"></script>
+  <script src="js/lens.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjs/9.4.4/math.js"></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <style>
@@ -60,12 +61,15 @@
 			<div class="col-12">
 				<div class="card">
 					<div class="card-header d-flex justify-content-between align-items-center">
-						<div class="publish-control">
-							<label class="switch">
-								<input type="checkbox" id="pageToggle">
-								<span class="slider round"></span>
-							</label>
-							<span class="switch-label">Publish Geospace</span>
+						<div class="d-flex align-items-center gap-3">
+							<div class="publish-control">
+								<label class="switch">
+									<input type="checkbox" id="pageToggle">
+									<span class="slider round"></span>
+								</label>
+								<span class="switch-label">Publish Geospace</span>
+							</div>
+							<div id="lensSelect" style="display:none"></div>
 						</div>
 						<div id="connectionStatus" class="connection-status">
 							<span id="statusMessage">Connected</span>
@@ -211,9 +215,13 @@ async function loadAppConfig() {
 
     try {
         App = await $.ajax({ url: 'app', dataType: 'json' });
-        AppState.videoAspect = App.device.aspect || '16:9';
         document.title = App.manifest.acapPackageConf.setup.friendlyName;
         $('.sidebar-heading').text(document.title);
+
+        // Markers and matrix are the selected lens's own
+        DataQLens.init(App, { holder: document.getElementById('lensSelect'), onChange: changeLens });
+        await DataQLens.load(App);
+        AppState.videoAspect = DataQLens.aspect();
 
         // Store marker data for later initialization
         AppState.savedMarkers = App.settings.markers || [];
@@ -392,14 +400,15 @@ function initializeVideo() {
 	var videoWidth = 1280;
 	var videoHeight = 720;
 
-	switch (App.device.aspect) {
+	switch (DataQLens.aspect()) {
 		case '4:3': width = 800; height = 600; videoWidth = 800; videoHeight = 600;break;
 		case '1:1': width = 800; height = 800; videoWidth = 640; videoHeight = 640;break;
 		case '16:10': width = 800; height = 500; videoWidth = 800; videoHeight = 500;break;
 		default: width = 800; height = 450; videoWidth = 1280; videoHeight = 720;break;
 	}
 
-	if( App.device.rotation === 90 || App.device.rotation === 270 ) {
+	const rotation = (App.settings.scene && App.settings.scene.rotation) || 0;
+	if( rotation === 90 || rotation === 270 ) {
 		var temp = width;
 		width = height;
 		height = temp;
@@ -414,12 +423,33 @@ function initializeVideo() {
 
     const secureConnection = location.protocol === 'https:' ? ' secure=true' : '';
     const player = '<media-stream-player hostname="' + window.location.hostname + '" ' +
-        secureConnection + ' format="RTP_H264" compression="40" audio="0" resolution="' +
+        secureConnection + DataQLens.cameraAttr() + ' format="RTP_H264" compression="40" audio="0" resolution="' +
         videoWidth + 'x' + videoHeight + '" variant="basic" autoplay></media-stream-player>';
 
     // Update only the video div instead of video-view
     const videoDiv = document.getElementById('video');
     videoDiv.innerHTML = player;
+}
+
+/* Another lens: its own video, tracker overlay and calibration markers. The
+ * map keeps every lens's objects: they share one GPS space. */
+async function changeLens() {
+    AppState.markers.forEach(marker => {
+        marker.videoMarker.remove();
+        AppState.map.removeLayer(marker.mapMarker);
+    });
+    AppState.markers.clear();
+    AppState.nextMarkerId = 0;
+    detections = {};
+    const ctx = document.getElementById('detection-canvas').getContext('2d');
+    ctx.clearRect(0, 0, 1000, 1000);
+
+    await DataQLens.load(App);
+    AppState.videoAspect = DataQLens.aspect();
+    AppState.savedMarkers = App.settings.markers || [];
+    initializeVideo();
+    initializeSavedMarkers();
+    setMode(AppState.currentMode);   /* shows the markers when calibrating */
 }
 
 // Marker Management
@@ -583,12 +613,10 @@ function saveMarkers() {
         "markers": markerArray
     };
 
-    $.ajax({
-        type: "POST",
-        url: 'settings',
-		contentType: 'application/json',
-		data: JSON.stringify(markersPayload),
-        success: function(response) {
+    // Markers and matrix are saved for the selected lens
+    DataQLens.save(markersPayload)
+        .done(function(response) {
+            App.settings.markers = markerArray;
             // After markers are saved, calculate and save homography
             try {
                 const matrix = calculateHomography(points);
@@ -596,30 +624,25 @@ function saveMarkers() {
                     "matrix": matrix
                 };
 
-                $.ajax({
-                    type: "POST",
-                    url: 'settings',
-					contentType: 'application/json',
-					data: JSON.stringify(matrixPayload),
-                    success: function(response) {
+                DataQLens.save(matrixPayload)
+                    .done(function(response) {
+                        App.settings.matrix = matrix;
                         showToast("Calibration complete", 'success');
                         resetSaveButton();
-                    },
-                    error: function(xhr, status, error) {
+                    })
+                    .fail(function(xhr, status, error) {
                         showToast("Calibration failed", 'danger');
                         resetSaveButton();
-                    }
-                });
+                    });
             } catch (error) {
                 showToast(error.message, 'danger');
                 resetSaveButton();
             }
-        },
-        error: function(xhr, status, error) {
+        })
+        .fail(function(xhr, status, error) {
             showToast("Failed to save markers", 'danger');
             resetSaveButton();
-        }
-    });
+        });
 }
 
 function resetSaveButton() {
@@ -878,8 +901,8 @@ function setupValidationHandlers() {
         // Get normalized coordinates
         const normalized = viewToNormalizedCoords(x, y, this);
 
-        // Send coordinates for validation
-        var url = 'geospace?x=' + normalized.x + '&y=' + normalized.y;
+        // Send coordinates for validation, transformed with the lens's matrix
+        var url = DataQLens.withLens('geospace?x=' + normalized.x + '&y=' + normalized.y);
         $.ajax({
             type: "GET",
             dataType: 'json',
@@ -1200,7 +1223,8 @@ function onMessageArrived(message) {
 		}
 	}
 
-	if( topic === "tracker") {
+	/* The video overlay shows the selected lens only; the map shows every lens */
+	if( topic === "tracker" && DataQLens.matches(detection)) {
 		if (detection.active )
 			detections[detection.id] = detection;
 		else

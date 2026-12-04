@@ -11,6 +11,7 @@
     <script src="js/media-stream-player.min.js"></script>
     <script src="js/paho-mqtt-min.js"></script>
     <script src="js/livefeed.js"></script>
+    <script src="js/lens.js"></script>
 </head>
 <body>
 <div class="d-flex" id="wrapper">
@@ -37,12 +38,15 @@
 			<div class="col-12">
 				<div class="card">
 					<div class="card-header d-flex justify-content-between align-items-center">
-						<div class="publish-control">
-							<label class="switch">
-								<input type="checkbox" id="pageToggle">
-								<span class="slider round"></span>
-							</label>
-							<span class="switch-label">Publish Tracker</span>
+						<div class="d-flex align-items-center gap-3">
+							<div class="publish-control">
+								<label class="switch">
+									<input type="checkbox" id="pageToggle">
+									<span class="slider round"></span>
+								</label>
+								<span class="switch-label">Publish Tracker</span>
+							</div>
+							<div id="lensSelect" style="display:none"></div>
 						</div>
 						<div id="connectionStatus" class="connection-status">
 							<span id="statusMessage">Connected</span>
@@ -94,6 +98,7 @@ var app = null;
 var width = 800;
 var height = 450;
 var trackers = {};   /* id -> the object's latest tracker message */
+var feed = null;
 
 $(document).ready(function() {
 
@@ -102,25 +107,26 @@ $(document).ready(function() {
 		url: 'app',
 		dataType: 'json',
 		cache: false,
-		success: function(data) {
+		success: async function(data) {
 			app = data;
 			document.title = app.manifest.acapPackageConf.setup.friendlyName;
 			$('.sidebar-heading').text(app.manifest.acapPackageConf.setup.friendlyName);
 
-			const aspectRatio = app.device.aspect || '16:9';
-			const [aspectWidth, aspectHeight] = aspectRatio.split(':').map(Number);
-			const paddingPercentage = (aspectHeight / aspectWidth) * 100;
+			DataQLens.init(app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
 			const content = document.getElementById('locationContent');
 
 			/* Overlay comes from MQTT over WebSocket when possible, else HTTP polling */
-			LiveFeed(app, {
+			feed = LiveFeed(app, {
 				publish: 'tracker', topic: 'tracker', what: 'trackers',
 				clientId: 'WS-' + app.manifest.acapPackageConf.setup.appName + '-',
 				toggle: document.getElementById('pageToggle'),
 				setVisible: function(on) { content.classList.toggle('hidden', !on); },
 				pollUrl: function() { return 'objectdetections?trackers=1'; },
 				pollMs: 250,
-				onPoll: function(data) { showTrackers(data && Array.isArray(data.list) ? data.list : []); },
+				lens: DataQLens.current,
+				onPoll: function(data) {
+					showTrackers(data && DataQLens.polled(data) && Array.isArray(data.list) ? data.list.filter(DataQLens.polled) : []);
+				},
 				onMessage: function(tracker) {
 					if (tracker.active == false)
 						delete trackers[tracker.id];
@@ -130,10 +136,11 @@ $(document).ready(function() {
 				},
 				onSource:   function() { showTrackers([]); },
 				onPollLost: function() { showTrackers([]); }
-			}).start();
+			});
+			feed.start();
 
-			$('.video-panel').css('padding-top', `${paddingPercentage}%`);
-			PlayVideo(aspectRatio, app.settings.scene.rotation );
+			await DataQLens.load(app);
+			PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
 		},
         error: function(response) {
 			showToast("The application is not running",'danger');
@@ -142,6 +149,14 @@ $(document).ready(function() {
         }
 	});
 });
+
+/* Another lens: its own trackers, video and rotation */
+async function changeLens() {
+	showTrackers([]);
+	if (feed) feed.reset();
+	await DataQLens.load(app);
+	PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
+}
 
 function appendTextCells(row, values) {
 	values.forEach(function(value) {
@@ -237,10 +252,11 @@ function PlayVideo(aspect, rotation) {
 	if (location.protocol === 'https:')
 		secureConnection = " secure=true"
 	var player = '<media-stream-player hostname="' + window.location.hostname + '"'	+ secureConnection
+				+ DataQLens.cameraAttr()
 				+ ' format="RTP_H264" compression="40" audio="0"'
 				+ ' resolution="' + videoWidth + 'x' + videoHeight + '"'
 				+ ' variant="basic" autoplay></media-stream-player>';
-	$("#video").append(player);
+	$("#video").empty().append(player);
 }
 
 function showToast(message, type = 'danger') {

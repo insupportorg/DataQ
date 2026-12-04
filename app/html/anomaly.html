@@ -11,6 +11,7 @@
   <script src="js/jquery-3.7.1.min.js"></script>
   <script src="js/bootstrap.bundle.min.js"></script>
   <script src="js/media-stream-player.min.js"></script>
+  <script src="js/lens.js"></script>
   <style>
     #video-view { position:relative; }
     .hidden { display: none !important; }
@@ -45,12 +46,15 @@
       <div class="col-12">
         <div class="card">
           <div class="card-header d-flex justify-content-between align-items-center">
-            <div class="publish-control">
-              <label class="switch">
-                <input type="checkbox" id="pageToggle">
-                <span class="slider round"></span>
-              </label>
-              <span class="switch-label">Anomaly configuration [BETA]</span>
+            <div class="d-flex align-items-center gap-3">
+              <div class="publish-control">
+                <label class="switch">
+                  <input type="checkbox" id="pageToggle">
+                  <span class="slider round"></span>
+                </label>
+                <span class="switch-label">Anomaly configuration [BETA]</span>
+              </div>
+              <div id="lensSelect" style="display:none"></div>
             </div>
           </div>
           <div id="locationContent" class="location-content hidden">
@@ -496,43 +500,53 @@ function save() {
   };
   var payload = { anomaly: result };
 
-  $.ajax({
-    type: "POST",
-    url: 'settings',
-    contentType: 'application/json',
-    data: JSON.stringify(payload),
-    success: function() {
-      showToast("Anomaly configuration saved",'info');
-    },
-    error: function() {
-      showToast("Failed to save anomaly configuration",'danger');
-    }
-  });
+  DataQLens.save(payload)
+    .done(function() { showToast("Anomaly configuration saved",'info'); })
+    .fail(function() { showToast("Failed to save anomaly configuration",'danger'); });
 }
 $("#save-anomaly-settings").on("click", function(){ save(); });
+
+// The selected lens's anomaly settings, rebuilt to have per-group areas
+function useLensAnomaly() {
+  if (!window.app.settings.anomaly) window.app.settings.anomaly = {};
+  if (!window.app.settings.anomaly.humans) window.app.settings.anomaly.humans = {common:[],restricted:[],settings:{}};
+  if (!window.app.settings.anomaly.vehicles) window.app.settings.anomaly.vehicles = {common:[],restricted:[],settings:{}};
+  anomaly = window.app.settings.anomaly;
+  setConfigToUI(anomaly);
+  updateAreaCounts();
+}
+
+// Another lens: its own areas, settings, statistics and video
+async function changeLens() {
+  selectedType = null; selectedIndex = -1; isDragging = false; dragHandle = null;
+  await DataQLens.load(window.app);
+  useLensAnomaly();
+  if (document.getElementById('pageToggle').checked)
+    PlayVideo(DataQLens.aspect(), window.app.settings.scene.rotation || 0);
+  if (currentGroup) restoreAreas(currentGroup);
+  else if (ctx) ctx.clearRect(0,0,$canvas.width,$canvas.height);
+  updateStatistics();
+}
+
 $(document).ready(function(){
   $.ajax({
     type: "GET",
     url: 'app',
     dataType: 'json',
     cache: false,
-    success: function(data) {
+    success: async function(data) {
       window.app = data;
       const toggle = document.getElementById('pageToggle');
       const content = document.getElementById('locationContent');
       toggle.checked = window.app.settings.publish.anomaly;
       content.classList.toggle('hidden', !window.app.settings.publish.anomaly);
-      const aspectRatio = window.app.device.aspect || '16:9';
+      DataQLens.init(window.app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
+      await DataQLens.load(window.app);
+      const aspectRatio = DataQLens.aspect();
       const rotation = window.app.settings.scene.rotation || 0;
       PlayVideo(aspectRatio, rotation);
 
-      // Rebuild anomaly state to have per-group areas
-      if (!window.app.settings.anomaly) window.app.settings.anomaly = {};
-      if (!window.app.settings.anomaly.humans) window.app.settings.anomaly.humans = {common:[],restricted:[],settings:{}};
-      if (!window.app.settings.anomaly.vehicles) window.app.settings.anomaly.vehicles = {common:[],restricted:[],settings:{}};
-      anomaly = window.app.settings.anomaly;
-      setConfigToUI(anomaly);
-      updateAreaCounts();
+      useLensAnomaly();
 
       // Start with both sections collapsed and no areas drawn
       $(".collapse").removeClass("show");
@@ -574,7 +588,7 @@ $(document).ready(function(){
           $.ajax({type: "POST", url: 'settings', contentType: 'application/json', data: JSON.stringify(payload)});
           content.classList.toggle('hidden', !this.checked);
           if(this.checked){
-            const aspectRatio = window.app.device.aspect || '16:9';
+            const aspectRatio = DataQLens.aspect();
             const rotation = window.app.settings.scene.rotation || 0;
             PlayVideo(aspectRatio, rotation);
             ctx = $("#settings-canvas")[0].getContext("2d");
@@ -678,9 +692,13 @@ function renderStatsRows(stats) {
 
 // Fetch & calculate statistics, fill tables
 function updateStatistics() {
+  // The groups of lens N > 1 are humans_N and vehicles_N
+  const lens = DataQLens.current();
+  const suffix = lens > 1 ? '_' + lens : '';
   $.getJSON('status', function(status) {
-    let humans = status.humans || {};
-    let vehicles = status.vehicles || {};
+    if (lens !== DataQLens.current()) return;   // the lens changed meanwhile
+    let humans = status['humans' + suffix] || {};
+    let vehicles = status['vehicles' + suffix] || {};
 
     function getArray(prop) {
       return Array.isArray(prop) ? prop : [];
@@ -727,7 +745,7 @@ function PlayVideo(aspect, rotation) {
     .css("width",width+"px").css("height",height+"px");
   $("#settings-canvas").attr("width",width).attr("height",height)
     .css("width",width+"px").css("height",height+"px");
-  let player = `<media-stream-player hostname="${window.location.hostname}"
+  let player = `<media-stream-player hostname="${window.location.hostname}"${DataQLens.cameraAttr()}
     format="RTP_H264" compression="40" audio="0"
     resolution="${videoWidth}x${videoHeight}" variant="basic" autoplay></media-stream-player>`;
   $("#video").empty().append(player);

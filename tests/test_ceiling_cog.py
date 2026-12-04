@@ -4,13 +4,13 @@ from native_harness import APP, function, run
 
 source = (APP / "ObjectDetection.c").read_text(encoding="utf-8-sig")
 vod = function(source, "static void VOD_Data(")
-if not re.search(r"rotate_bbox\(obj->x, obj->y, obj->w, obj->h, &rx, &ry, &rw, &rh, config_rotation\);.*?"
-                 r"else if \(config_cog == 2\) \{\s*od_ceiling_cog\(rx, ry, rw, rh, config_aspect, &cx, &cy\);", vod, re.S):
-    raise SystemExit("VOD_Data must give od_ceiling_cog the rotated box and the frame aspect when cog is 2")
+if not re.search(r"rotate_bbox\(obj->x, obj->y, obj->w, obj->h, &rx, &ry, &rw, &rh, L->rotation\);.*?"
+                 r"else if \(L->cog == 2\) \{\s*od_ceiling_cog\(rx, ry, rw, rh, L->aspect, &cx, &cy\);", vod, re.S):
+    raise SystemExit("VOD_Data must give od_ceiling_cog the rotated box and the lens's frame aspect when cog is 2")
 config = function(source, "void ObjectDetection_Config(")
-if not re.search(r"config_rotation = [^;]*;\s*config_aspect = od_frame_aspect\(ACAP_DEVICE_Prop\(\"aspect\"\), config_rotation\);",
+if not re.search(r"L->rotation = [^;]*;\s*L->aspect = od_frame_aspect\(aspect \? aspect : ACAP_DEVICE_Prop\(\"aspect\"\), L->rotation\);",
                  config):
-    raise SystemExit("ObjectDetection_Config must set config_aspect from the device aspect and the new rotation")
+    raise SystemExit("ObjectDetection_Config must set the lens aspect from its sensor (or the device) and the new rotation")
 
 defines = "\n".join(re.search(r"^#define %s\s+\S+" % name, source, re.M).group(0)
                     for name in ("CEILING_COG_RAMP_DISTANCE", "CEILING_COG_WIDTH_FRACTION",

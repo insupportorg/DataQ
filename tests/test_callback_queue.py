@@ -21,9 +21,9 @@ def queues_then_flushes(signature, queue_call):
 
 queues_then_flushes("static void VOD_Data(", "od_queue_callbacks(")
 queues_then_flushes("gboolean update_trackers(", "od_queue_callbacks(")
-queues_then_flushes("void ObjectDetection_Reset(", "od_reset_locked();")
+queues_then_flushes("void ObjectDetection_Reset(", "od_reset_locked(")
 # The scene reset shares the config swap's critical section
-queues_then_flushes("void ObjectDetection_Config(", "od_reset_locked();")
+queues_then_flushes("void ObjectDetection_Config(", "od_reset_locked(")
 if "od_queue_callbacks(" not in function(source, "static void od_reset_locked("):
     raise SystemExit("od_reset_locked must queue its callbacks")
 
@@ -86,7 +86,7 @@ static void g_main_context_invoke(void *context, GSourceFunc function, gpointer 
 }
 
 static GMutex detection_mutex;
-typedef void (*ObjectDetection_Callback)(cJSON *detections);
+typedef void (*ObjectDetection_Callback)(cJSON *detections, int lens);
 typedef void (*TrackerDetection_Callback)(cJSON *detections, int timer);
 static ObjectDetection_Callback detectionsCallback = 0;
 static TrackerDetection_Callback trackerCallback = 0;
@@ -97,10 +97,11 @@ typedef struct {
 ''' + queue + r'''
 
 static char seen[256];
-static void detections_cb(cJSON *list) {
+static void detections_cb(cJSON *list, int lens) {
     CHECK(!detection_mutex.locked);
-    strcat(seen, cJSON_GetArrayItem(list, 0)->valuestring);
-    strcat(seen, " ");
+    char entry[32];
+    snprintf(entry, sizeof(entry), "%s%d ", cJSON_GetArrayItem(list, 0)->valuestring, lens);
+    strcat(seen, entry);
     cJSON_Delete(list);
 }
 static void tracker_cb(cJSON *tracker, int timer) {
@@ -127,12 +128,13 @@ static GList* tracker(GList *trackers, const char *id, int timer) {
     return g_list_prepend(trackers, cb);   /* as the producers build their lists */
 }
 /* One producer step: queue under the mutex, flush after it */
-static void produce(cJSON *detections, GList *trackers) {
+static void produce_lens(int lens, cJSON *detections, GList *trackers) {
     g_mutex_lock(&detection_mutex);
-    od_queue_callbacks(detections, trackers);
+    od_queue_callbacks(lens, detections, trackers);
     g_mutex_unlock(&detection_mutex);
     od_flush_callbacks();
 }
+static void produce(cJSON *detections, GList *trackers) { produce_lens(1, detections, trackers); }
 
 int main(void) {
     cJSON_Hooks hooks = { counting_malloc, counting_free };
@@ -142,7 +144,7 @@ int main(void) {
 
     /* Main thread: dispatched at once, detections before trackers */
     produce(list_of("A"), tracker(tracker(NULL, "a1", 0), "a2", 1));
-    CHECK(strcmp(seen, "A a1 a2+ ") == 0);
+    CHECK(strcmp(seen, "A1 a1 a2+ ") == 0);
 
     /* Another thread: held for the main loop, then dispatched in production order */
     seen[0] = 0;
@@ -154,9 +156,9 @@ int main(void) {
     CHECK(held == 4 && seen[0] == 0);
     on_main_thread = 1;
     od_dispatch_callbacks(NULL);                /* the first held dispatch drains all */
-    CHECK(strcmp(seen, "B b1 c1+ D ") == 0);
+    CHECK(strcmp(seen, "B1 b1 c1+ D1 ") == 0);
     CHECK(od_dispatch_callbacks(NULL) == G_SOURCE_REMOVE);   /* later ones find nothing */
-    CHECK(strcmp(seen, "B b1 c1+ D ") == 0);
+    CHECK(strcmp(seen, "B1 b1 c1+ D1 ") == 0);
 
     /* A main-thread producer drains earlier held work first */
     seen[0] = 0;
@@ -164,7 +166,13 @@ int main(void) {
     produce(list_of("E"), NULL);
     on_main_thread = 1;
     produce(NULL, tracker(NULL, "f1", 1));
-    CHECK(strcmp(seen, "E f1+ ") == 0);
+    CHECK(strcmp(seen, "E1 f1+ ") == 0);
+
+    /* Each list reaches main.c with the lens it came from */
+    seen[0] = 0;
+    produce_lens(2, list_of("H"), NULL);
+    produce_lens(3, list_of("I"), tracker(NULL, "i1", 0));
+    CHECK(strcmp(seen, "H2 I3 i1 ") == 0);
 
     /* Without subscribers the payloads are freed, not leaked */
     detectionsCallback = 0;

@@ -9,13 +9,16 @@
 extern "C" {
 #endif
 
+// Most lenses (VOD channels) subscribed at once. Lens numbers are 1-based.
+#define VOD_MAX_LENSES 8
+
 typedef struct {
     char *name;   // Attribute type name
     char *value;  // Attribute value (class name)
 } vod_attribute_t;
 
 typedef struct {
-    char id[32];        // String version of unique id
+    char id[32];        // String version of unique id. With several lenses: track id * 10 + lens
     float confidence;   // Score of the last accepted detection
     int type;           // Class type (id) of the last accepted detection
     char class_name[64];// Class name of the type
@@ -26,17 +29,30 @@ typedef struct {
     bool updated;       // True if a detection was accepted this scene, false if repeated unchanged
 } vod_object_t;
 
-// Callback signature: called with list of current objects
-typedef void (*vod_callback_t)(const vod_object_t *objects, size_t num_objects, void *user_data);
+// Callback signature: called with the lens and the list of its current objects
+typedef void (*vod_callback_t)(int lens, const vod_object_t *objects, size_t num_objects, void *user_data);
 
 /**
- * Initialize the VOD object detection wrapper.
- * @param channel    Channel to subscribe to.
+ * Initialize the VOD object detection wrapper and subscribe to every lens
+ * the camera can run detection on at once (up to VOD_MAX_LENSES).
  * @param cb         Callback to receive detected objects.
  * @param user_data  User pointer passed to callback.
- * @return 0 on success, negative on error.
+ * @return 0 on success (at least lens 1 subscribed), negative on error.
  */
-int VOD_Init(int channel, vod_callback_t cb, void *user_data, int predictions);
+int VOD_Init(vod_callback_t cb, void *user_data, int predictions);
+
+/**
+ * Lenses the camera can run detection on at once (1..VOD_MAX_LENSES).
+ * Needs no subscription, so settings can be applied before VOD_Init.
+ */
+int VOD_Lens_Capacity(void);
+
+/**
+ * Lenses with a running subscription, ascending.
+ * @return Number of lens numbers written to lenses.
+ */
+int VOD_Lenses(int *lenses, int max);
+
 cJSON*	VOD_Detector_Information();
 cJSON*	VOD_Label_List();
 void	VOD_Reset();

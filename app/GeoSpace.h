@@ -15,9 +15,11 @@ extern "C" {
 #define MATRIX_SIZE 9
 typedef double HomographyMatrix[MATRIX_SIZE];
 
+// Each lens has its own homography (lens is 1-based).
 void GeoSpace_Init();
-int  GeoSpace_transform(int x, int y, double *lat, double *lon);
-int  GeoSpace_Matrix( cJSON* matrix);
+int  GeoSpace_transform(int lens, int x, int y, double *lat, double *lon);
+int  GeoSpace_Matrix(int lens, cJSON* matrix);   // NULL or invalid clears the lens's matrix
+int  GeoSpace_Active(int lens);
 
 #ifdef __cplusplus
 }

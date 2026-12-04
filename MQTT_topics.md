@@ -11,6 +11,12 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 | `name` | String | Camera name (if configured in MQTT settings) |
 | `location` | String | Camera location label (if configured in MQTT settings) |
 
+### Multilens cameras
+
+DataQ runs object detection on every lens the camera can analyse at the same time. Topics are the same for all lenses. The `detections`, `tracker`, `path`, `occupancy`, `geospace` and `image` payloads carry `lens`: the lens the data came from, numbered from 1 (lens N is `camera=N` in VAPIX). Single-lens cameras send `"lens": 1`. Coordinates are in the view of that lens. `status` and `event` describe the device and have no `lens`.
+
+On a camera with more than one lens, the object `id` is the camera's track id × 10 + the lens, so `"572"` is track 57 on lens 2. Ids are then unique across lenses. Single-lens cameras keep the camera's track ids.
+
 ---
 
 ## connect/{serial}
@@ -24,12 +30,15 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
   "connected": true,
   "model": "P3245-V",
   "address": "192.168.1.100",
+  "lenses": 1,
   "labels": ["Human", "Car", "Bike", "Bus", "Truck"],
   "serial": "B8A44F7ADD87",
   "name": "Front entrance",
   "location": "Sweden"
 }
 ```
+
+`lenses` is the number of lenses DataQ runs object detection on.
 
 ### Disconnected payload (LWT)
 ```jsonc
@@ -65,11 +74,12 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 ## detections/{serial}
 
 **Retained:** no  
-**Trigger:** Every detection cycle (~10 Hz). An empty `list` is published once when the scene clears.  
+**Trigger:** Every detection cycle (~10 Hz) of each lens, with that lens's objects. An empty `list` is published once when a lens's scene clears.  
 **Enable/disable:** `publish.detections`
 
 ```jsonc
 {
+  "lens": 1,
   "list": [
     {
       "id": "abc123",
@@ -91,6 +101,7 @@ Every payload published via `MQTT_Publish_JSON` automatically receives three ext
 
 | Field | Type | Description |
 |---|---|---|
+| `lens` | Integer | Lens of every object in `list` (top level) |
 | `id` | String | Unique tracking ID |
 | `class` | String | Detected class label |
 | `confidence` | Integer | Confidence 0–100 of the last accepted detection |
@@ -115,6 +126,7 @@ A change to an ignored class sends one `active: false` update with the last visi
 ```jsonc
 {
   "id": "abc123",
+  "lens": 1,
   "class": "Human",
   "confidence": 87,
   "maxConfidence": 92,
@@ -142,6 +154,7 @@ A change to an ignored class sends one `active: false` update with the last visi
 | Field | Type | Description |
 |---|---|---|
 | `id` | String | Unique tracking ID |
+| `lens` | Integer | Lens the object is seen by |
 | `class` | String | Detected class label |
 | `confidence` | Integer | Confidence 0–100 of the last accepted detection |
 | `maxConfidence` | Integer | Highest confidence of a frame that passed the scene’s confidence, area, size and class filters. The class filter uses the published label, including vehicle subtypes such as Car and Truck. Consumers can apply a confidence threshold to this field even when the object’s latest score has dropped. The peak survives a wake from `maxIdle` and a cut-off rebirth |
@@ -185,6 +198,7 @@ A change to an ignored class also ends the current path. If tracking resumes, th
   "maxSpeed": 4.1,
   "maxIdle": 0.5,
   "id": "abc123",
+  "lens": 1,
   "color": "Silver",
   "stitched": true,
   "anomaly": "Wrong way",
@@ -212,6 +226,7 @@ A change to an ignored class also ends the current path. If tracking resumes, th
 | `maxSpeed` | Float | Highest speed detected |
 | `maxIdle` | Float | Longest idle period in seconds |
 | `id` | String | Unique tracking ID |
+| `lens` | Integer | Lens the path was seen by. Paths are only stitched to paths of the same lens |
 | `color`, `color2` | String | Primary/secondary color labels _(optional)_ |
 | `face` | Boolean | Face visible _(optional, humans only)_ |
 | `hat` | String | Hat type _(optional, humans only)_ |
@@ -227,7 +242,7 @@ A change to an ignored class also ends the current path. If tracking resumes, th
 
 ## occupancy/{serial}
 
-Whole-frame fallback — published when **no polygon areas are configured**.
+Whole-frame fallback — published for each lens that has **no polygon areas configured**, with that lens's whole view.
 
 **Retained:** no  
 **Trigger:** On change (hold-down debounce: increases immediately, decreases after `holdTime` seconds).  
@@ -239,6 +254,7 @@ Whole-frame fallback — published when **no polygon areas are configured**.
     "Human": 3,
     "Car": 1
   },
+  "lens": 1,
   "timestamp": 1772276400318,
   "serial": "B8A44F7ADD87",
   "name": "Front entrance",
@@ -252,7 +268,7 @@ Whole-frame fallback — published when **no polygon areas are configured**.
 
 ## occupancy/{serial}/{area_name}
 
-Per-area topic — published for **each configured polygon area** instead of the whole-frame topic above.
+Per-area topic — published for **each configured polygon area** instead of the whole-frame topic above. An area is drawn on one lens and counts only that lens's objects; areas saved before multilens support belong to lens 1.
 
 **Retained:** no  
 **Trigger:** On change (hold-down debounce: increases immediately, decreases after `holdTime` seconds).  
@@ -265,6 +281,7 @@ Per-area topic — published for **each configured polygon area** instead of the
     "Car": 0
   },
   "area": "Entrance",
+  "lens": 1,
   "timestamp": 1772276400318,
   "serial": "B8A44F7ADD87",
   "name": "Front entrance",
@@ -272,7 +289,7 @@ Per-area topic — published for **each configured polygon area** instead of the
 }
 ```
 
-`occupancy` contains all class labels that have been counted at least once in this area (zero values are included once a class has appeared). `area` is the user-defined name of the polygon zone.
+`occupancy` contains all class labels that have been counted at least once in this area (zero values are included once a class has appeared). `area` is the user-defined name of the polygon zone, and `lens` the lens it was drawn on.
 
 ---
 
@@ -301,7 +318,7 @@ Additional fields are event-specific and come from the Axis event system.
 ## geospace/{serial}
 
 **Retained:** no  
-**Trigger:** Every tracker update when Geospace calibration is active  
+**Trigger:** Every tracker update of a lens whose Geospace calibration is active. Each lens is calibrated on its own.  
 **Enable/disable:** `publish.geospace`
 
 ```jsonc
@@ -312,6 +329,7 @@ Additional fields are event-specific and come from the Axis event system.
   "age": 3.2,
   "idle": 0.0,
   "id": "abc123",
+  "lens": 1,
   "active": true,
   "confidence": 87,
   "maxConfidence": 92,
@@ -327,13 +345,14 @@ Additional fields are event-specific and come from the Axis event system.
 ## image/{serial}
 
 **Retained:** no  
-**Trigger:** Immediately when enabled; then daily at 12:00 local time  
+**Trigger:** Immediately when enabled; then daily at 12:00 local time. One image per lens.  
 **Enable/disable:** `publish.image`
 
-Resolution: **640×360** for 16:9 cameras. For other aspect ratios the smallest supported resolution with width ≥ 640 is used.
+Resolution: **640×360** for 16:9 lenses. For other aspect ratios the smallest supported resolution with width ≥ 640 is used.
 
 ```jsonc
 {
+  "lens": 1,
   "rotation": 0,
   "aspect": "16:9",
   "timestamp": 1772276400318,
@@ -346,7 +365,8 @@ Resolution: **640×360** for 16:9 cameras. For other aspect ratios the smallest 
 
 | Field | Type | Description |
 |---|---|---|
-| `rotation` | Integer | Camera rotation in degrees (0, 90, 180, 270) |
-| `aspect` | String | Camera aspect ratio (e.g. `16:9`, `4:3`) |
+| `lens` | Integer | Lens the image is from |
+| `rotation` | Integer | Rotation in degrees (0, 90, 180, 270) set in the lens's scene |
+| `aspect` | String | The lens's aspect ratio (e.g. `16:9`, `4:3`) |
 | `timestamp` | Float | Epoch milliseconds of capture |
 | `image` | String | Base64-encoded JPEG |
