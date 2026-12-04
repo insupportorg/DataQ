@@ -29,7 +29,7 @@ int         Lens_Valid(int lens);          /* 1..LENS_MAX */
 const char* Lens_Aspect(int lens);         /* Sensor aspect, e.g. "16:9" */
 
 /* Effective "scene", "anomaly", "stitch", "markers" or "matrix" of a lens.
- * Internally managed: do not delete. */
+ * Returns an owned snapshot. The caller must cJSON_Delete it. */
 cJSON*      Lens_Get(int lens, const char* key);
 
 /* Settings_Updated_Callback hook: re-applies the lenses whose settings changed */

@@ -60,7 +60,7 @@ static void receive(int lens, const vod_object_t* objects, size_t count, void* d
     CHECK(count <= 4);
     observed_count = count;
     observed_lens = lens;
-    memcpy(observed, objects, count * sizeof(*objects));
+    if (count) memcpy(observed, objects, count * sizeof(*objects));
 }
 static void frame_on(int lens, VOD__Detection** detections, size_t count, VOD__Event** events, size_t event_count) {
     input_scene.n_detections = count;
@@ -311,6 +311,7 @@ int main(void) {
     CHECK(observed_lens == 2);
     expect("572", true, true);
     for (int i = 0; i < 10; ++i) frame_on(2, NULL, 0, NULL, 0);
+    CHECK(observed_lens == 2 && observed_count == 0);
     CHECK(g_ch[1].object_map == NULL && g_ch[0].object_map != NULL);
     frame_on(1, detections, 1, NULL, 0);
     expect("571", true, true);

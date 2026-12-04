@@ -18,6 +18,7 @@
 #include "cJSON.h"
 #include "ACAP.h"
 #include "VOD.h"
+#include "Lens.h"
 
 #define LOG(fmt, args...) { syslog(LOG_INFO, fmt, ## args); printf(fmt, ## args); }
 #define LOG_WARN(fmt, args...) { syslog(LOG_WARNING, fmt, ## args); printf(fmt, ## args); }
@@ -1081,16 +1082,14 @@ gboolean update_trackers(gpointer user_data) {
 }
 
 int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_Callback tracker) {
+    /* Predictions are device-wide and configured in lens 1's scene. */
+    cJSON* scene = Lens_Get(1, "scene");
+    int allow_predictions = cJSON_IsFalse(cJSON_GetObjectItem(scene, "tracker_confidence"));
+    cJSON_Delete(scene);
     g_mutex_lock(&detection_mutex);
     LOG_TRACE("%s: Entry\n",__func__);
     detectionsCallback = detections;
     trackerCallback = tracker;
-	int allow_predictions = 0;
-	cJSON* settings = ACAP_Get_Config("settings");
-	cJSON* scene = settings?cJSON_GetObjectItem(settings,"scene"):0;
-	cJSON* tracker_confidence = scene?cJSON_GetObjectItem(scene,"tracker_confidence"):0;
-	if( tracker_confidence && tracker_confidence->type==cJSON_False)
-		allow_predictions = 1;
 
     if (VOD_Init(VOD_Data, NULL, allow_predictions) != 0) {
         LOG_WARN("%s: Object detection service failed\n", __func__);

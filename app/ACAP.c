@@ -57,6 +57,15 @@ struct ACAP_HTTP_Response_T {
  *-----------------------------------------------------*/
 static cJSON* app = NULL;
 static cJSON* status_container = NULL;
+static GRecMutex settings_mutex;
+
+void ACAP_Settings_Lock(void) {
+    g_rec_mutex_lock(&settings_mutex);
+}
+
+void ACAP_Settings_Unlock(void) {
+    g_rec_mutex_unlock(&settings_mutex);
+}
 
 /*-----------------------------------------------------
  * Internal forward declarations
@@ -199,7 +208,9 @@ ACAP_ENDPOINT_app(const ACAP_HTTP_Response response, const ACAP_HTTP_Request req
         ACAP_HTTP_Respond_Error(response, 405, "Method Not Allowed - Use GET");
         return;
     }
+    ACAP_Settings_Lock();
     cJSON* public_app = cJSON_Duplicate(app, 1);
+    ACAP_Settings_Unlock();
     if (!public_app) {
         ACAP_HTTP_Respond_Error(response, 500, "Failed to serialize app data");
         return;
@@ -218,7 +229,15 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
     }
 
     if (strcmp(method, "GET") == 0) {
-        ACAP_HTTP_Respond_JSON(response, cJSON_GetObjectItem(app, "settings"));
+        ACAP_Settings_Lock();
+        cJSON* snapshot = cJSON_Duplicate(cJSON_GetObjectItem(app, "settings"), 1);
+        ACAP_Settings_Unlock();
+        if (!snapshot) {
+            ACAP_HTTP_Respond_Error(response, 500, "Failed to read settings");
+            return;
+        }
+        ACAP_HTTP_Respond_JSON(response, snapshot);
+        cJSON_Delete(snapshot);
         return;
     }
 
@@ -244,6 +263,7 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
 
         LOG_TRACE("%s: %s\n", __func__, body);
 
+        ACAP_Settings_Lock();
         cJSON* settings = cJSON_GetObjectItem(app, "settings");
         cJSON* param = params->child;
         while (param) {
@@ -256,7 +276,12 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
         }
 
         cJSON_Delete(params);
-        ACAP_FILE_Write("localdata/settings.json", settings);
+        int saved = ACAP_FILE_Write("localdata/settings.json", settings);
+        ACAP_Settings_Unlock();
+        if (!saved) {
+            ACAP_HTTP_Respond_Error(response, 500, "Failed to save settings");
+            return;
+        }
         ACAP_HTTP_Respond_Text(response, "Settings updated successfully");
         return;
     }
@@ -1474,25 +1499,26 @@ int ACAP_FILE_Write(const char* filepath, cJSON* object) {
         return 0;
     }
 
-    FILE* file = ACAP_FILE_Open(filepath, "w");
-    if (!file) {
-        LOG_WARN("Error opening %s for writing\n", filepath);
+    char fullpath[ACAP_MAX_PATH_LENGTH];
+    if (snprintf(fullpath, sizeof(fullpath), "%s%s", ACAP_FILE_Path, filepath) >= (int)sizeof(fullpath)) {
+        LOG_WARN("Path too long\n");
         return 0;
     }
 
     char* jsonString = cJSON_Print(object);
     if (!jsonString) {
         LOG_WARN("JSON serialization error for %s\n", filepath);
-        fclose(file);
         return 0;
     }
 
-    int result = fputs(jsonString, file);
+    /* Replace the previous JSON only after the complete new file was written. */
+    GError* error = NULL;
+    gboolean saved = g_file_set_contents_full(fullpath, jsonString, -1,
+                                              G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error);
     free(jsonString);
-    fclose(file);
-
-    if (result < 0) {
-        LOG_WARN("Could not save data to %s\n", filepath);
+    if (!saved) {
+        LOG_WARN("Could not save %s: %s\n", filepath, error->message);
+        g_error_free(error);
         return 0;
     }
     return 1;

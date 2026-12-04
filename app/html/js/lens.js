@@ -24,6 +24,7 @@ var DataQLens = (function () {
     var perLens  = false;   /* the camera has the lens endpoint */
     var selected = 1;
     var loaded   = true;    /* app.settings holds the selected lens's settings */
+    var loadGeneration = 0;
 
     function readStored() {
         try { return parseInt(localStorage.getItem(STORAGE_KEY), 10); } catch (e) { return NaN; }
@@ -138,17 +139,17 @@ var DataQLens = (function () {
     }
 
     /* Puts the selected lens's own settings in app.settings (scene, anomaly,
-     * stitch, markers, matrix). Always resolves; when the camera does not
-     * answer, app.settings is left as it was and save() refuses to write it
-     * to this lens. */
+     * stitch, markers, matrix). Resolves to app on success, or null if the
+     * request failed or was superseded by a newer load. */
     function load(app) {
         var lens = selected;
+        var generation = ++loadGeneration;
         if (!perLens) { loaded = true; return Promise.resolve(app); }
         loaded = false;
         return new Promise(function (resolve) {
             $.ajax({ type: 'GET', url: 'lens?id=' + lens, dataType: 'json', cache: false, timeout: 5000 })
                 .done(function (data) {
-                    if (lens !== selected) return resolve(app);   /* the lens changed again meanwhile */
+                    if (generation !== loadGeneration || lens !== selected) return resolve(null);
                     Object.keys(LENS_KEYS).forEach(function (key) {
                         var none = LENS_KEYS[key];
                         app.settings[key] = (data && data[key] !== undefined && data[key] !== null)
@@ -158,8 +159,9 @@ var DataQLens = (function () {
                     resolve(app);
                 })
                 .fail(function () {
-                    if (lens === selected) toast('Could not read the settings of lens ' + lens, 'danger');
-                    resolve(app);
+                    if (generation === loadGeneration && lens === selected)
+                        toast('Could not read the settings of lens ' + lens, 'danger');
+                    resolve(null);
                 });
         });
     }

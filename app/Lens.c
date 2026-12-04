@@ -29,9 +29,6 @@
 static const char* const LENS_KEYS[] = { "scene", "anomaly", "stitch", "markers", "matrix" };
 #define LENS_KEY_COUNT ((int)(sizeof(LENS_KEYS) / sizeof(LENS_KEYS[0])))
 
-/* Recursive: Lens_Get locks too, and runs inside lens_sync_locked */
-static GRecMutex lens_mutex;
-
 static int  lens_capacity = 0;              /* Lenses 1..capacity are configured; 0 until Lens_Init */
 static int  lens_active[LENS_MAX];          /* Lenses detection runs on */
 static int  lens_active_count = 0;
@@ -39,8 +36,6 @@ static char lens_aspect[LENS_MAX + 1][24];  /* Empty: the device aspect */
 
 /* Defaults for the keys a lens has not saved, derived from lens 1 */
 static cJSON* lens_defaults = NULL;
-static cJSON* lens_defaults_retired = NULL; /* Freed at the next rebuild, as a reader may still hold it */
-static cJSON* lens_defaults_source = NULL;  /* Lens 1 scene and stitch the defaults were built from */
 
 /* What was last applied per lens */
 static cJSON* lens_applied[LENS_MAX + 1];
@@ -70,16 +65,17 @@ static cJSON* settings_root(void) {
     return ACAP_Get_Config("settings");
 }
 
-static void set_item(cJSON* object, const char* key, cJSON* value) {
-    if (cJSON_GetObjectItem(object, key))
-        cJSON_ReplaceItemInObject(object, key, value);
-    else
-        cJSON_AddItemToObject(object, key, value);
+/* Takes ownership, also on failure. */
+static int set_item(cJSON* object, const char* key, cJSON* value) {
+    int ok = cJSON_GetObjectItem(object, key) ? cJSON_ReplaceItemInObject(object, key, value)
+                                            : cJSON_AddItemToObject(object, key, value);
+    if (!ok)
+        cJSON_Delete(value);
+    return ok;
 }
 
 /* The lens's element in settings "lenses", created if asked for */
-static cJSON* lens_element(int lens, int create) {
-    cJSON* settings = settings_root();
+static cJSON* lens_element(cJSON* settings, int lens, int create) {
     if (!settings)
         return NULL;
     cJSON* lenses = cJSON_GetObjectItem(settings, "lenses");
@@ -87,7 +83,8 @@ static cJSON* lens_element(int lens, int create) {
         if (!create)
             return NULL;
         lenses = cJSON_CreateArray();
-        set_item(settings, "lenses", lenses);
+        if (!set_item(settings, "lenses", lenses))
+            return NULL;
     }
     cJSON* item = NULL;
     cJSON_ArrayForEach(item, lenses) {
@@ -98,7 +95,10 @@ static cJSON* lens_element(int lens, int create) {
     if (!create)
         return NULL;
     item = cJSON_CreateObject();
-    cJSON_AddNumberToObject(item, "lens", lens);
+    if (!cJSON_AddNumberToObject(item, "lens", lens)) {
+        cJSON_Delete(item);
+        return NULL;
+    }
     cJSON_AddItemToArray(lenses, item);
     return item;
 }
@@ -129,42 +129,36 @@ static cJSON* lens_build_defaults(cJSON* scene1, cJSON* stitch1) {
     return defaults;
 }
 
-/* Call with lens_mutex held */
-static void lens_refresh_defaults_locked(void) {
-    cJSON* settings = settings_root();
-    cJSON* scene1 = settings ? cJSON_GetObjectItem(settings, "scene") : NULL;
-    cJSON* stitch1 = settings ? cJSON_GetObjectItem(settings, "stitch") : NULL;
-    cJSON* source = cJSON_CreateObject();
-    cJSON_AddItemToObject(source, "scene", scene1 ? cJSON_Duplicate(scene1, 1) : cJSON_CreateNull());
-    cJSON_AddItemToObject(source, "stitch", stitch1 ? cJSON_Duplicate(stitch1, 1) : cJSON_CreateNull());
-    if (lens_defaults && lens_defaults_source && cJSON_Compare(source, lens_defaults_source, 1)) {
-        cJSON_Delete(source);
-        return;
-    }
-    if (lens_defaults_retired)
-        cJSON_Delete(lens_defaults_retired);
-    lens_defaults_retired = lens_defaults;
-    lens_defaults = lens_build_defaults(scene1, stitch1);
-    if (lens_defaults_source)
-        cJSON_Delete(lens_defaults_source);
-    lens_defaults_source = source;
-}
-
-cJSON* Lens_Get(int lens, const char* key) {
-    if (!key)
-        return NULL;
+/* Call with the settings lock held. */
+static cJSON* lens_value(int lens, const char* key) {
     cJSON* settings = settings_root();
     if (!Lens_Valid(lens) || lens == 1)
         return settings ? cJSON_GetObjectItem(settings, key) : NULL;
-    g_rec_mutex_lock(&lens_mutex);
-    cJSON* element = lens_element(lens, 0);
+    cJSON* element = lens_element(settings, lens, 0);
     cJSON* value = element ? cJSON_GetObjectItem(element, key) : NULL;
     if (!value && lens_defaults)
         value = cJSON_GetObjectItem(lens_defaults, key);
-    g_rec_mutex_unlock(&lens_mutex);
     return value;
 }
 
+cJSON* Lens_Get(int lens, const char* key) {
+    ACAP_Settings_Lock();
+    cJSON* copy = cJSON_Duplicate(lens_value(lens, key), 1);
+    ACAP_Settings_Unlock();
+    return copy;
+}
+
+/* Put inherited filters in the settings that the next save will persist.
+ * This also handles partial lens entries restored via the settings endpoint. */
+static void lens_seed_filters(void) {
+    for (int lens = 2; lens <= lens_capacity; ++lens) {
+        cJSON* element = lens_element(settings_root(), lens, 1);
+        if (!cJSON_GetObjectItem(element, "scene"))
+            set_item(element, "scene", cJSON_Duplicate(cJSON_GetObjectItem(lens_defaults, "scene"), 1));
+        if (!cJSON_GetObjectItem(element, "stitch"))
+            set_item(element, "stitch", cJSON_Duplicate(cJSON_GetObjectItem(lens_defaults, "stitch"), 1));
+    }
+}
 static int lens_changed(cJSON* applied, const char* key, cJSON* value) {
     cJSON* old = cJSON_GetObjectItem(applied, key);
     if (!old && !value)
@@ -182,35 +176,30 @@ static void lens_remember(cJSON* applied, const char* key, cJSON* value) {
 }
 
 /* Applies what changed since the last call, or everything when forced.
- * Call with lens_mutex held. */
+ * Call with the settings lock held. */
 static void lens_sync_locked(int force) {
-    lens_refresh_defaults_locked();
     for (int lens = 1; lens <= lens_capacity; ++lens) {
         if (!lens_applied[lens])
             lens_applied[lens] = cJSON_CreateObject();
         cJSON* applied = lens_applied[lens];
 
-        cJSON* scene = Lens_Get(lens, "scene");
+        cJSON* scene = lens_value(lens, "scene");
         if (force || lens_changed(applied, "scene", scene)) {
             if (scene)
                 ObjectDetection_Config(lens, scene, Lens_Aspect(lens));
             lens_remember(applied, "scene", scene);
         }
 
-        cJSON* stitch = Lens_Get(lens, "stitch");
+        cJSON* stitch = lens_value(lens, "stitch");
         if (force || lens_changed(applied, "stitch", stitch)) {
             if (stitch)
                 Stitch_Settings(lens, stitch);
             lens_remember(applied, "stitch", stitch);
         }
 
-        cJSON* markers = Lens_Get(lens, "markers");
-        cJSON* matrix = Lens_Get(lens, "matrix");
-        if (force || lens_changed(applied, "markers", markers) || lens_changed(applied, "matrix", matrix)) {
-            /* A matrix counts only with the markers it was computed from */
-            int calibrated = markers && cJSON_IsArray(markers) && cJSON_GetArraySize(markers) > 0;
-            GeoSpace_Matrix(lens, calibrated ? matrix : NULL);
-            lens_remember(applied, "markers", markers);
+        cJSON* matrix = lens_value(lens, "matrix");
+        if (force || lens_changed(applied, "matrix", matrix)) {
+            GeoSpace_Matrix(lens, matrix);
             lens_remember(applied, "matrix", matrix);
         }
     }
@@ -218,14 +207,62 @@ static void lens_sync_locked(int force) {
 
 void Lens_Settings_Updated(const char* service, cJSON* data) {
     (void)data;
-    if (lens_capacity == 0 || !service)
-        return;   /* Lens_Init applies everything */
-    if (strcmp(service, "scene") && strcmp(service, "stitch") && strcmp(service, "markers") &&
-        strcmp(service, "matrix") && strcmp(service, "lenses"))
+    if (!service || (strcmp(service, "scene") && strcmp(service, "stitch") &&
+        strcmp(service, "matrix") && strcmp(service, "lenses")))
         return;
-    g_rec_mutex_lock(&lens_mutex);
-    lens_sync_locked(0);
-    g_rec_mutex_unlock(&lens_mutex);
+    ACAP_Settings_Lock();
+    if (lens_capacity) {
+        if (strcmp(service, "lenses") == 0)
+            lens_seed_filters();
+        lens_sync_locked(0);
+    }
+    ACAP_Settings_Unlock();
+}
+
+/* Install a staged, already named item without allocating after the disk write.
+ * All keys passed here are string literals. */
+static void install_saved_item(cJSON* settings, cJSON* staged, const char* key) {
+    cJSON* value = cJSON_DetachItemFromObject(staged, key);
+    cJSON* old = cJSON_GetObjectItem(settings, key);
+    if (old)
+        cJSON_ReplaceItemViaPointer(settings, old, value);
+    else
+        cJSON_AddItemToObjectCS(settings, key, value);
+}
+
+/* Stage the edit so a failed save leaves the running configuration intact. */
+static int lens_save(int lens, cJSON* params) {
+    cJSON* settings = settings_root();
+    cJSON* staged = cJSON_Duplicate(settings, 1);
+    cJSON* target = lens == 1 ? staged : lens_element(staged, lens, 1);
+    int updated = 0;
+    for (int k = 0; k < LENS_KEY_COUNT; ++k) {
+        const char* key = LENS_KEYS[k];
+        cJSON* value = cJSON_GetObjectItem(params, key);
+        if (value) {
+            if (!set_item(target, key, cJSON_Duplicate(value, 1))) {
+                updated = -1;
+                break;
+            }
+            ++updated;
+        }
+    }
+    if (updated > 0 && !ACAP_FILE_Write("localdata/settings.json", staged))
+        updated = -1;
+    if (updated > 0) {
+        if (lens == 1) {
+            for (int k = 0; k < LENS_KEY_COUNT; ++k) {
+                const char* key = LENS_KEYS[k];
+                if (cJSON_GetObjectItem(params, key))
+                    install_saved_item(settings, staged, key);
+            }
+        } else {
+            install_saved_item(settings, staged, "lenses");
+        }
+        lens_sync_locked(0);
+    }
+    cJSON_Delete(staged);
+    return updated;
 }
 
 /*------------------------------------------------------------------
@@ -246,12 +283,12 @@ static void Lens_HTTP(const ACAP_HTTP_Response response, const ACAP_HTTP_Request
     if (!method || strcmp(method, "GET") == 0) {
         cJSON* reply = cJSON_CreateObject();
         cJSON_AddNumberToObject(reply, "lens", lens);
-        g_rec_mutex_lock(&lens_mutex);
+        ACAP_Settings_Lock();
         for (int k = 0; k < LENS_KEY_COUNT; ++k) {
-            cJSON* value = Lens_Get(lens, LENS_KEYS[k]);
+            cJSON* value = lens_value(lens, LENS_KEYS[k]);
             cJSON_AddItemToObject(reply, LENS_KEYS[k], value ? cJSON_Duplicate(value, 1) : cJSON_CreateNull());
         }
-        g_rec_mutex_unlock(&lens_mutex);
+        ACAP_Settings_Unlock();
         ACAP_HTTP_Respond_JSON(response, reply);
         cJSON_Delete(reply);
         return;
@@ -279,26 +316,15 @@ static void Lens_HTTP(const ACAP_HTTP_Response response, const ACAP_HTTP_Request
         return;
     }
 
-    int updated = 0;
-    g_rec_mutex_lock(&lens_mutex);
-    cJSON* settings = settings_root();
-    for (int k = 0; settings && k < LENS_KEY_COUNT; ++k) {
-        cJSON* value = cJSON_GetObjectItem(params, LENS_KEYS[k]);
-        if (!value)
-            continue;
-        cJSON* target = lens == 1 ? settings : lens_element(lens, 1);
-        if (!target)
-            continue;
-        set_item(target, LENS_KEYS[k], cJSON_Duplicate(value, 1));
-        updated++;
-    }
-    if (updated) {
-        ACAP_FILE_Write("localdata/settings.json", settings);
-        lens_sync_locked(0);
-    }
-    g_rec_mutex_unlock(&lens_mutex);
+    ACAP_Settings_Lock();
+    int updated = lens_save(lens, params);
+    ACAP_Settings_Unlock();
     cJSON_Delete(params);
 
+    if (updated < 0) {
+        ACAP_HTTP_Respond_Error(response, 500, "Failed to save lens settings");
+        return;
+    }
     if (!updated) {
         ACAP_HTTP_Respond_Error(response, 400, "No lens settings in request");
         return;
@@ -334,16 +360,20 @@ void Lens_Init(int capacity) {
         lens_read_aspect(lens);
         LOG("Lens %d aspect: %s\n", lens, Lens_Aspect(lens));
     }
-    g_rec_mutex_lock(&lens_mutex);
+    ACAP_Settings_Lock();
     lens_capacity = capacity;
+    cJSON* settings = settings_root();
+    lens_defaults = lens_build_defaults(cJSON_GetObjectItem(settings, "scene"),
+                                        cJSON_GetObjectItem(settings, "stitch"));
+    lens_seed_filters();
     lens_sync_locked(1);
-    g_rec_mutex_unlock(&lens_mutex);
+    ACAP_Settings_Unlock();
     ACAP_HTTP_Node("lens", Lens_HTTP);
     LOG("Lens settings applied for %d lens(es)\n", capacity);
 }
 
 void Lens_Set_Active(const int* lenses, int count) {
-    g_rec_mutex_lock(&lens_mutex);
+    ACAP_Settings_Lock();
     lens_active_count = 0;
     for (int i = 0; lenses && i < count && lens_active_count < LENS_MAX; ++i) {
         if (Lens_Valid(lenses[i]))
@@ -353,7 +383,6 @@ void Lens_Set_Active(const int* lenses, int count) {
         lens_active[0] = 1;
         lens_active_count = 1;
     }
-    g_rec_mutex_unlock(&lens_mutex);
 
     /* Served by GET app as device.lenses */
     cJSON* list = cJSON_CreateArray();
@@ -368,6 +397,7 @@ void Lens_Set_Active(const int* lenses, int count) {
         set_item(device, "lenses", list);
     else
         cJSON_Delete(list);
+    ACAP_Settings_Unlock();
     ACAP_STATUS_SetNumber("objectdetection", "lenses", lens_active_count);
     LOG("Object detection lenses: %d\n", lens_active_count);
 }

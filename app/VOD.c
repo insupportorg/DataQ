@@ -582,8 +582,8 @@ static void detection_callback(const uint8_t *data, size_t size, void *user_data
 
     pthread_mutex_unlock(&vod_mutex);
 
-    // Now call callback WITHOUT holding the mutex
-    if (callback && out_objs) {
+    // Empty scenes advance this lens's occupancy debounce and periodic samples.
+    if (callback) {
         callback(lens, out_objs, out_count, user_data_copy);
         for (size_t i = 0; i < out_count; ++i) {
             if (out_objs[i].attributes) {

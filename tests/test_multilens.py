@@ -247,8 +247,11 @@ run(PREAMBLE + r'''
 #define LENS_MAX 8
 static int Lens_Valid(int lens) { return lens >= 1 && lens <= LENS_MAX; }
 static cJSON *settings;
+static void ACAP_Settings_Lock(void) {}
+static void ACAP_Settings_Unlock(void) {}
 static cJSON* ACAP_Get_Config(const char *name) { return strcmp(name, "settings") == 0 ? settings : NULL; }
-static double ACAP_DEVICE_Timestamp(void) { return 1000; }
+static double now_ms = 1000;
+static double ACAP_DEVICE_Timestamp(void) { return now_ms; }
 static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return "SERIAL"; }
 static cJSON* ObjectDetection_Labels(void) { return NULL; }
 static guint g_timeout_add_seconds(guint seconds, GSourceFunc function, gpointer data) {
@@ -335,6 +338,15 @@ int main(void) {
     CHECK(published[0] == 0 && status[0] == 0);
     process(people("Human", 1, left), 9);            /* not a lens */
     CHECK(published[0] == 0 && status[0] == 0);
+
+    /* A quiet lens delivers empty frames until its pending decrease matures. */
+    cJSON* occ = cJSON_GetObjectItem(settings, "occupancy");
+    cJSON_SetNumberValue(cJSON_GetObjectItem(occ, "holdTime"), 3);
+    process(people("Human", 0, NULL), 2);
+    CHECK(published[0] == 0);
+    now_ms += 3000;
+    process(people("Human", 0, NULL), 2);
+    CHECK(strcmp(published, "occupancy/SERIAL/Yard@2={\"Human\":0} ") == 0);
 
     /* Periodic, no areas: each lens averages its own frames; lens 1 keeps the old status key */
     load("{\"occupancy\":{" COMMON ",\"publishMode\":\"periodic\",\"periodicInterval\":1,\"areas\":[]}}");

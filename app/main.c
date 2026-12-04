@@ -441,6 +441,8 @@ Fire_Anomaly() {
 }
 
 
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(cJSON, cJSON_Delete)
+
 void
 Check_Anomaly(cJSON* tracker) {
 
@@ -524,7 +526,7 @@ Check_Anomaly(cJSON* tracker) {
     }
 
 	if(!publishAnomaly) return;
-    cJSON* anomaly = Lens_Get(lens, "anomaly");
+    g_autoptr(cJSON) anomaly = Lens_Get(lens, "anomaly");
     if (!anomaly) return;
     if (!anomaly->child) return;
     cJSON* group = NULL;
@@ -1160,6 +1162,7 @@ static void fallback_status_key(int lens, char* key, size_t size) {
  */
 static gboolean periodic_occupancy_cb(gpointer user_data) {
     (void)user_data;
+    ACAP_Settings_Lock();
     double now = ACAP_DEVICE_Timestamp();
 
     for (int i = 0; i < g_area_count; i++) {
@@ -1208,6 +1211,7 @@ static gboolean periodic_occupancy_cb(gpointer user_data) {
         fb->acc_sum   = cJSON_CreateObject();
         fb->acc_count = 0;
     }
+    ACAP_Settings_Unlock();
     return G_SOURCE_CONTINUE;
 }
 
@@ -1512,29 +1516,34 @@ void Detections_Data(cJSON *list, int lens) {
     }
     lasty_detections_was_empty[lens] = cJSON_GetArraySize(list) == 0;
 
+    ACAP_Settings_Lock();
     if (publishOccupancy)
         ProcessOccupancy(list, lens);
+    ACAP_Settings_Unlock();
 
     Detections_Snapshot_Keep(list, lens);   /* takes list; nothing may use it after this */
 }
 
-void Event_Callback(cJSON *event, void* userdata) {
-    if (!event)
-        return;
-
+static int event_enabled(const char* topic) {
     cJSON* settings = ACAP_Get_Config("settings");
-    if (!settings)
-        return;
     cJSON* publish = cJSON_GetObjectItem(settings, "publish");
-    if (!publish)
-        return;
+    if (!cJSON_IsTrue(cJSON_GetObjectItem(publish, "events"))) return 0;
+    cJSON* filter = NULL;
+    cJSON_ArrayForEach(filter, cJSON_GetObjectItem(settings, "eventTopics")) {
+        cJSON* enabled = cJSON_GetObjectItem(filter, "enabled");
+        cJSON* match = cJSON_GetObjectItem(filter, "topic");
+        if (cJSON_IsFalse(enabled) && cJSON_IsString(match) && strstr(topic, match->valuestring))
+            return 0;
+    }
+    return 1;
+}
 
-    if (!cJSON_GetObjectItem(publish, "events") || cJSON_GetObjectItem(publish, "events")->type != cJSON_True)
-        return;
-
+void Event_Callback(cJSON *event, void* userdata) {
     cJSON* eventTopic = cJSON_DetachItemFromObject(event, "event");
-    if (!eventTopic)
+    if (!cJSON_IsString(eventTopic)) {
+        cJSON_Delete(eventTopic);
         return;
+    }
 
     int ignore = 0;
     if (!ignore && strstr(eventTopic->valuestring, "HardwareFailure")) ignore = 1;
@@ -1551,17 +1560,12 @@ void Event_Callback(cJSON *event, void* userdata) {
         return;
     }
 
-    cJSON* eventFilter = cJSON_GetObjectItem(settings, "eventTopics") ? cJSON_GetObjectItem(settings, "eventTopics")->child : 0;
-    while (eventFilter) {
-        cJSON* enabledItem = cJSON_GetObjectItem(eventFilter, "enabled");
-        if (enabledItem && enabledItem->type == cJSON_False) {
-            const char* ignoreTopic = cJSON_GetObjectItem(eventFilter, "topic") ? cJSON_GetObjectItem(eventFilter, "topic")->valuestring : 0;
-            if (ignoreTopic && strstr(eventTopic->valuestring, ignoreTopic)) {
-                cJSON_Delete(eventTopic);
-                return;
-            }
-        }
-        eventFilter = eventFilter->next;
+    ACAP_Settings_Lock();
+    int enabled = event_enabled(eventTopic->valuestring);
+    ACAP_Settings_Unlock();
+    if (!enabled) {
+        cJSON_Delete(eventTopic);
+        return;
     }
 
     char topic[256];
@@ -1591,6 +1595,7 @@ static void Capture_And_Publish_Lens_Image(int lens) {
         cJSON *scene = Lens_Get(lens, "scene");
         cJSON *rot = scene ? cJSON_GetObjectItem(scene, "rotation") : NULL;
         if (rot) rotation = rot->valueint;
+        cJSON_Delete(scene);
     }
 
     {
@@ -2047,8 +2052,10 @@ int main(void) {
      * this thread still run at once. g_main_loop_run() nests on this ownership. */
     g_main_context_acquire(NULL);
 
+    ACAP_Settings_Lock();
     cJSON* settings = ACAP_Init(APP_PACKAGE, Settings_Updated_Callback);
     HandleVersionUpdateConfigurations(settings);
+    ACAP_Settings_Unlock();
 
     ACAP_STATUS_SetObject("detections", "paths", cJSON_CreateArray());
 
@@ -2086,7 +2093,9 @@ int main(void) {
     }
 
     GeoSpace_Init();
+    ACAP_Settings_Lock();
     Occupancy_Load_Areas();
+    ACAP_Settings_Unlock();
     g_timeout_add_seconds(15 * 60, MQTT_Publish_Device_Status, NULL);
 
 	ACAP_EVENTS_Add_Event("anomaly", "DataQ: Anomaly", 1);
