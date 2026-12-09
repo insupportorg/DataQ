@@ -25,8 +25,14 @@
  *       onPoll:     function (data) {},         // a poll response
  *       onMessage:  function (payload) {},      // a WebSocket message, parsed
  *       onSource:   function (source) {},       // now 'ws', 'poll' or 'off'
- *       onPollLost: function () {}              // polls keep failing
+ *       onPollLost: function () {},             // polls keep failing
+ *       lens:       function () { return 1; }   // optional: the lens shown (multilens cameras)
  *   }).start();
+ *
+ * With opts.lens, WebSocket messages of other lenses are dropped (payloads
+ * number lenses from 0: lens N is "lens": N-1, and a payload without "lens"
+ * is lens 1) and poll URLs get &lens=N. After the page changes
+ * the lens, reset() drops polls in flight and starts polling the new lens.
  *
  * onSource runs before the new source delivers anything. The new source may
  * never send what clears the old source's overlay (the camera publishes an
@@ -167,12 +173,25 @@ function LiveFeed(app, opts) {
         if (polling) pollTimer = setTimeout(poll, opts.pollMs);
     }
 
+    /* The lens shown changed: polls in flight are for the old one */
+    function reset() {
+        if (!polling) return;
+        stopPolling();
+        startPolling();
+    }
+
+    function pollUrl() {
+        var url = opts.pollUrl();
+        if (!opts.lens || /[?&]lens=/.test(url)) return url;
+        return url + (url.indexOf('?') < 0 ? '?' : '&') + 'lens=' + opts.lens();
+    }
+
     function poll() {
         pollTimer = null;
         if (!polling) return;
         if (document.hidden) { schedulePoll(); return; }   /* no load while tab is hidden */
         var gen = pollGen;   /* a request from before a stop/start must not arm a second loop */
-        $.ajax({ type: 'GET', url: opts.pollUrl(), dataType: 'json', cache: false, timeout: POLL_TIMEOUT_MS,
+        $.ajax({ type: 'GET', url: pollUrl(), dataType: 'json', cache: false, timeout: POLL_TIMEOUT_MS,
             success: function (data) {
                 if (gen !== pollGen) return;
                 if (pollFailures || !pollSucceeded) updateConnectionStatus('polling');
@@ -343,7 +362,9 @@ function LiveFeed(app, opts) {
         if (!wsActive()) return;   /* polling owns the overlay */
         var payload;
         try { payload = JSON.parse(message.payloadString); } catch (e) { return; }
-        if (payload) onMessage(payload);
+        if (!payload) return;
+        if (opts.lens && (parseInt(payload.lens, 10) || 0) + 1 !== opts.lens()) return;   /* another lens */
+        onMessage(payload);
     }
 
     function updateConnectionStatus(status) {
@@ -360,5 +381,5 @@ function LiveFeed(app, opts) {
         }
     }
 
-    return { start: start, source: function () { return source; } };
+    return { start: start, reset: reset, source: function () { return source; } };
 }

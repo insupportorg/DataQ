@@ -1,5 +1,5 @@
 """A path's confidence is its highest during tracking. python tests/test_path_confidence.py"""
-from native_harness import APP, function, run
+from native_harness import APP, LENS_PAYLOAD, function, run
 
 main = (APP / "main.c").read_text(encoding="utf-8-sig")
 paths = "\n".join(function(main, signature) for signature in (
@@ -25,11 +25,11 @@ run(r'''
 #include <string.h>
 #include "cJSON.h"
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "Failed: %s at %d\n", #condition, __LINE__); exit(1); } } while (0)
-int GeoSpace_transform(int x, int y, double *lat, double *lon) { (void)x; (void)y; (void)lat; (void)lon; return 0; }
+int GeoSpace_transform(int lens, int x, int y, double *lat, double *lon) { (void)lens; (void)x; (void)y; (void)lat; (void)lon; return 0; }
 double ACAP_DEVICE_Timestamp(void) { return 5000; }
 cJSON* PathCache;
 static int stitch_allow_class_switch = 0;
-''' + paths + "\n" + merge + r'''
+''' + LENS_PAYLOAD + paths + "\n" + merge + r'''
 
 /* maxConfidence < 0: a message without it */
 static const char *tracker_class = "Human";
@@ -106,7 +106,7 @@ static int class_confidence_of(cJSON* path) {
 static cJSON* merged_of(const char *clsA, int confA, const char *clsB, int confB) {
     cJSON* a = segment(clsA, confA, 0);
     cJSON* b = segment(clsB, confB, 100);
-    cJSON* merged = merge_paths(a, b);
+    cJSON* merged = merge_paths(a, b, stitch_allow_class_switch);
     cJSON_Delete(a);
     cJSON_Delete(b);
     CHECK(merged);
@@ -166,7 +166,7 @@ int main(void) {
      * at 60 whose 90 was scored as Human loses to a Human segment at 85 */
     cJSON* a = segment_since("Bike", 90, 60, 0);
     cJSON* b = segment("Human", 85, 100);
-    merged = merge_paths(a, b);
+    merged = merge_paths(a, b, stitch_allow_class_switch);
     CHECK(strcmp(class_of(merged), "Human") == 0);
     CHECK(cJSON_GetObjectItem(merged, "confidence")->valueint == 90);
     CHECK(class_confidence_of(merged) == 85);
@@ -176,12 +176,12 @@ int main(void) {
     /* Same class: the surer of the two, dropped where it equals confidence */
     a = segment_since("Human", 90, 60, 0);
     b = segment("Human", 85, 100);
-    merged = merge_paths(a, b);
+    merged = merge_paths(a, b, stitch_allow_class_switch);
     CHECK(cJSON_GetObjectItem(merged, "confidence")->valueint == 90 && class_confidence_of(merged) == 85);
     cJSON_Delete(merged);
     cJSON_Delete(b);
     b = segment("Human", 95, 100);
-    merged = merge_paths(a, b);
+    merged = merge_paths(a, b, stitch_allow_class_switch);
     CHECK(cJSON_GetObjectItem(merged, "confidence")->valueint == 95 && class_confidence_of(merged) == -1);
     cJSON_Delete(merged);
     cJSON_Delete(a);
@@ -193,7 +193,7 @@ int main(void) {
     step("before-move", 2000, 10, 48, 95);
     cJSON* moving = cJSON_GetObjectItem(PathCache, "before-move");
     b = segment("Bus", 80, 100);
-    merged = merge_paths(moving, b);
+    merged = merge_paths(moving, b, stitch_allow_class_switch);
     CHECK(strcmp(class_of(merged), "Bus") == 0);
     cJSON_Delete(merged);
 
@@ -202,7 +202,7 @@ int main(void) {
     cJSON* last = tracker("before-move", 3000, 0, 10, 47, 95);
     moving = ProcessPaths(last);
     CHECK(moving && class_confidence_of(moving) == 93);
-    merged = merge_paths(moving, b);
+    merged = merge_paths(moving, b, stitch_allow_class_switch);
     CHECK(strcmp(class_of(merged), "Truck") == 0);
     cJSON_Delete(last);
     cJSON_Delete(moving);

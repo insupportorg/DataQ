@@ -10,8 +10,8 @@
     <script src="js/bootstrap.bundle.min.js"></script>
     <script src="js/media-stream-player.min.js"></script>
     <script src="js/paho-mqtt-min.js"></script>
-    <script src="js/areaselect.js"></script>
     <script src="js/livefeed.js"></script>
+    <script src="js/lens.js"></script>
     <style>
         #detections-table tr {
             cursor: pointer;
@@ -50,12 +50,15 @@
             <div class="col-12">
                 <div class="card">
                     <div class="card-header d-flex justify-content-between align-items-center">
-                        <div class="publish-control">
-                            <label class="switch">
-                                <input type="checkbox" id="pageToggle">
-                                <span class="slider round"></span>
-                            </label>
-                            <span class="switch-label">Publish Paths</span>
+                        <div class="d-flex align-items-center gap-3">
+                            <div class="publish-control">
+                                <label class="switch">
+                                    <input type="checkbox" id="pageToggle">
+                                    <span class="slider round"></span>
+                                </label>
+                                <span class="switch-label">Publish Paths</span>
+                            </div>
+                            <div id="lensSelect" style="display:none"></div>
                         </div>
                         <div id="connectionStatus" class="connection-status">
                             <span id="statusMessage">Connected</span>
@@ -71,7 +74,6 @@
                                         <div id="video" style="width:100%; height:100%; position:absolute; top:0; left:0;"></div>
                                         <canvas id="detection-canvas" width="1000" height="1000" style="width:100%; height:100%; position:absolute; top:0px; left:0px;"></canvas>
                                         <canvas id="live-canvas" width="1000" height="1000" style="width:100%; height:100%; position:absolute; top:0px; left:0px; z-index:3; pointer-events:none;"></canvas>
-										<canvas id="settings-canvas" width="1000" height="1000" style="width:100%; height:100%; position:absolute; top:0px; left:0px; z-index:10; pointer-events:auto; border:2px solid red;"></canvas>
 									</div>
 								</div>
 								<!-- Table area -->
@@ -129,8 +131,6 @@ var pathSeq = -1;   /* the newest path seq polled from the camera; -1: none yet 
 var pathBoot = 0;   /* the app run pathSeq is from */
 const MAX_PATHS = 10;   /* as many as the camera keeps (RECENT_PATHS_MAX), so a source switch drops none */
 var feed = null;
-let stitchArea = {x1:250, y1:250, x2:750, y2:750};
-let areaSelector = null;
 
 function appendTextCells(row, values) {
     values.forEach(function(value) {
@@ -146,20 +146,17 @@ $(document).ready(function() {
         url: 'app',
         dataType: 'json',
         cache: false,
-        success: function(data) {
+        success: async function(data) {
             app = data;
             document.title = app.manifest.acapPackageConf.setup.friendlyName;
             $('.sidebar-heading').text(app.manifest.acapPackageConf.setup.friendlyName);
-            const aspectRatio = app.device.aspect || '16:9';
-            const [aspectWidth, aspectHeight] = aspectRatio.split(':').map(Number);
-            const paddingPercentage = (aspectHeight / aspectWidth) * 100;
             const content = document.getElementById('locationContent');
 
-            loadStitchSettings(app.settings.stitch);
+            DataQLens.init(app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
+            await DataQLens.load(app);
 
-            $('.video-panel').css('padding-top', `${paddingPercentage}%`);
-            PlayVideo(aspectRatio, app.settings.scene.rotation );
-            paths = (app.status.detections && app.status.detections.paths) || [];
+            PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
+            paths = ((app.status.detections && app.status.detections.paths) || []).filter(DataQLens.matches);
             DrawPaths();
 
             /* New paths come from MQTT over WebSocket when possible, else HTTP polling */
@@ -170,11 +167,12 @@ $(document).ready(function() {
                 setVisible: function(on) { content.classList.toggle('hidden', !on); },
                 pollUrl: pathsUrl,
                 pollMs: 1000,
+                lens: DataQLens.current,
                 onPoll: function(data) {
-                    if (!data || !Array.isArray(data.list)) return;
+                    if (!data || !Array.isArray(data.list) || !DataQLens.polled(data)) return;
                     pathSeq = data.seq;
                     pathBoot = data.boot;
-                    addPaths(data.list, data.all);
+                    addPaths(data.list.filter(DataQLens.polled), data.all);
                 },
                 onMessage: function(path) { addPaths([path], false); },
                 /* Paths are history, so a new source adds to them. Polling
@@ -195,6 +193,27 @@ $(document).ready(function() {
         }
     });
 });
+
+/* Another lens: its own paths, boxes, video and stitch settings. Polling
+ * starts again from every path the camera kept for that lens. */
+async function changeLens() {
+    restartLensPaths();
+    const lens = DataQLens.current();
+    if (!await DataQLens.load(app)) return;
+    if (DataQLens.current() !== lens) restartLensPaths();   /* back on the previous lens */
+    PlayVideo(DataQLens.aspect(), app.settings.scene.rotation );
+}
+
+function restartLensPaths() {
+    paths = [];
+    pathSeq = -1;
+    DrawPaths();
+    if (boxPolling) { stopBoxes(); startBoxes(); }
+    if (feed) {
+        feed.reset();
+        if (feed.source() === 'ws') catchUpPaths();
+    }
+}
 
 $('#detections-table').on('click', 'tr', function() {
     const index = $(this).index();
@@ -267,17 +286,19 @@ function DrawPaths() {
 }
 
 function pathsUrl() {
-    return 'objectdetections?paths=' + pathSeq + '&boot=' + pathBoot;
+    return DataQLens.withLens('objectdetections?paths=' + pathSeq + '&boot=' + pathBoot);
 }
 
 /* The WebSocket only carries paths published after it took over: fetch the
  * ones since the last poll (or all kept, when never polled). Some of them may
  * come over the WebSocket too; addPaths skips those. */
 function catchUpPaths() {
+    var lens = DataQLens.current();
     $.ajax({ type: 'GET', url: pathsUrl(), dataType: 'json', cache: false, timeout: 5000,
         success: function(data) {
             if (!data || !Array.isArray(data.list) || feed.source() !== 'ws') return;
-            addPaths(data.list, false);
+            if (lens !== DataQLens.current() || !DataQLens.polled(data)) return;
+            addPaths(data.list.filter(DataQLens.polled), false);
         }
     });
 }
@@ -342,11 +363,11 @@ function pollBoxes() {
     if (!boxPolling) return;
     if (document.hidden) { scheduleBoxes(); return; }   /* no load while tab is hidden */
     var gen = boxGen;   /* a request from before a stop/start must not arm a second loop */
-    $.ajax({ type: 'GET', url: 'objectdetections?list=1', dataType: 'json', cache: false, timeout: 2000,
+    $.ajax({ type: 'GET', url: DataQLens.withLens('objectdetections?list=1'), dataType: 'json', cache: false, timeout: 2000,
         success: function(data) {
             if (gen !== boxGen) return;
             boxFailures = 0;
-            var fresh = data && data.age >= 0 && data.age <= BOX_MAX_AGE_MS;
+            var fresh = data && data.age >= 0 && data.age <= BOX_MAX_AGE_MS && DataQLens.polled(data);
             DrawBoxes(fresh && Array.isArray(data.list) ? data.list : []);
         },
         error: function() {
@@ -406,10 +427,11 @@ function PlayVideo(aspect, rotation) {
     if (location.protocol === 'https:')
         secureConnection = " secure=true"
     var player = '<media-stream-player hostname="' + window.location.hostname + '"'  + secureConnection
+                + DataQLens.cameraAttr()
                 + ' format="RTP_H264" compression="40" audio="0"'
                 + ' resolution="' + videoWidth + 'x' + videoHeight + '"'
                 + ' variant="basic" autoplay></media-stream-player>';
-    $("#video").append(player);
+    $("#video").empty().append(player);
 }
 
 function showToast(message, type = 'danger') {
@@ -444,98 +466,6 @@ function showToast(message, type = 'danger') {
     });
 }
 
-function loadStitchSettings(settings) {
-  $('#stitchActive').prop('checked', settings.active || false);
-  $('#durationSetting').toggle(settings.active !== false); // default on
-  $('#areaSetting').toggle(settings.active !== false);
-  $('#stitchSaveSetting').toggle(settings.active !== false);
-  $('#stitchDurationDropdown').val(settings.duration || 4); // default 4 seconds
-  stitchArea = {
-    x1: settings.x1 || 250,
-    y1: settings.y1 || 250,
-    x2: settings.x2 || 750,
-    y2: settings.y2 || 750
-  };
-}
-
-function updateStitchAreaText() {
-    $('#stitchAreaText').text(
-        `[${stitchArea.x1},${stitchArea.y1}]–[${stitchArea.x2},${stitchArea.y2}]`
-    );
-}
-
-$('#stitchActive').on('change', function() {
-  let shown = $(this).is(':checked');
-  $('#durationSetting').toggle(shown);
-  $('#areaSetting').toggle(shown);
-  $('#stitchSaveSetting').toggle(shown);
-  if (!shown && areaSelector) {
-    areaSelector.show = false;
-    areaSelector.redraw();
-    $("#settings-canvas").css("visibility", "hidden");
-  }
-  // Immediately sync "active" property with backend
-  $.ajax({
-    type: "POST",
-    url: 'settings',
-    contentType: 'application/json',
-    data: JSON.stringify({stitch: {active: shown}}),
-    success: function() { showToast("Stitch activation updated", "success"); },
-    error: function() { showToast("Failed to update stitch active", "danger"); }
-  });
-});
-
-
-$('#editStitchArea').click(function() {
-    if (!areaSelector) {
-		areaSelector = new AreaSelector("settings-canvas", {
-		  modes: [{key:"aoi",label:"AOI"}],
-		  onchange: function(areas) {
-			stitchArea = areas.aoi || stitchArea;
-			updateStitchAreaText();
-		  },
-		  minWidth: 100,
-		  minHeight: 100
-		});
-    }
-    if (!stitchArea || stitchArea.x1 === undefined) {
-        stitchArea = { x1: 250, y1: 250, x2: 750, y2: 750 };
-    }
-    areaSelector.setAreas({aoi: stitchArea});
-    areaSelector.setMode("aoi");
-    areaSelector.show = true;
-    areaSelector.redraw();
-    $("#settings-canvas").css("visibility","visible");
-});
-
-$('#saveStitchSettings').click(function() {
-    let settings = {
-        active: $('#stitchActive').is(':checked'),
-        duration: parseInt($('#stitchDurationDropdown').val()),
-        // angle_threshold is hidden/advanced
-        x1: stitchArea.x1,
-        y1: stitchArea.y1,
-        x2: stitchArea.x2,
-        y2: stitchArea.y2
-    };
-    if (areaSelector) {
-        areaSelector.show = false;
-        areaSelector.redraw();
-        $("#settings-canvas").css("visibility", "hidden");
-    }
-    $.ajax({
-        type: "POST",
-        url: 'settings',
-        contentType: 'application/json',
-        data: JSON.stringify({stitch: settings}),
-        success: function() {
-            showToast("Stitch settings saved", "success");
-        },
-        error: function() {
-            showToast("Failed to save stitch settings", "danger");
-        }
-    });
-});
 </script>
 </body>
 </html>

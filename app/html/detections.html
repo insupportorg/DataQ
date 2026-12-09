@@ -13,6 +13,7 @@
     <script src="js/labelselector.js"></script>
     <script src="js/polygon-editor.js"></script>
     <script src="js/livefeed.js"></script>
+    <script src="js/lens.js"></script>
     <style>
         .zone-tab-btn { border-radius: 6px 6px 0 0; font-weight: 500; }
         .zone-tab-btn.active { background: var(--accent) !important; color: #fff !important; border-color: var(--accent) !important; }
@@ -50,12 +51,15 @@
 
             <div class="card mb-3">
                 <div class="card-header d-flex justify-content-between align-items-center">
-                    <div class="publish-control">
-                        <label class="switch">
-                            <input type="checkbox" id="pageToggle">
-                            <span class="slider round"></span>
-                        </label>
-                        <span class="switch-label">Publish Detections</span>
+                    <div class="d-flex align-items-center gap-3">
+                        <div class="publish-control">
+                            <label class="switch">
+                                <input type="checkbox" id="pageToggle">
+                                <span class="slider round"></span>
+                            </label>
+                            <span class="switch-label">Publish Detections</span>
+                        </div>
+                        <div id="lensSelect" style="display:none"></div>
                     </div>
                     <div id="connectionStatus" class="connection-status">
                         <span id="statusMessage">Connected</span>
@@ -182,54 +186,41 @@ let aoiPolygons = [];
 let exclusions  = [];
 let activeTab   = 'aoi';
 let polyEditor  = null;
+let feed        = null;
+let knownLabels = [];   /* the label filter's labels, to rebuild it for another lens */
 
 const AOI_COLOR   = '#22c55e';
 const EXCL_COLORS = ['#ef4444','#f97316','#a855f7','#ec4899','#06b6d4','#eab308','#14b8a6','#6366f1'];
 
 $(document).ready(function () {
     $.ajax({ type: 'GET', url: 'app', dataType: 'json', cache: false,
-        success: function (data) {
+        success: async function (data) {
             app = data;
             document.title = app.manifest.acapPackageConf.setup.friendlyName;
             $('.sidebar-heading').text(app.manifest.acapPackageConf.setup.friendlyName);
 
-            const aspectRatio = app.device.aspect || '16:9';
+            DataQLens.init(app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
 
             /* Overlay comes from MQTT over WebSocket when possible, else HTTP polling */
-            LiveFeed(app, {
+            feed = LiveFeed(app, {
                 publish: 'detections', topic: 'detections', what: 'detections', clientId: 'WS-Det-',
                 toggle: document.getElementById('pageToggle'),
                 setVisible: setPublishToolsVisible,
                 pollUrl: function () { return 'objectdetections?list=1'; },
                 pollMs: 250,
+                lens: DataQLens.current,
                 onPoll: function (data) {
-                    const fresh = data && data.age >= 0 && data.age <= POLL_MAX_AGE_MS;
+                    const fresh = data && data.age >= 0 && data.age <= POLL_MAX_AGE_MS && DataQLens.polled(data);
                     showDetections(fresh && Array.isArray(data.list) ? data.list : []);
                 },
                 onMessage:  function (payload) { showDetections(payload.list || []); },
                 onSource:   function () { showDetections([]); },
                 onPollLost: function () { showDetections([]); }
-            }).start();
+            });
+            feed.start();
 
-            $('#scene-confidence').val(app.settings.scene.confidence);
-            $('#scene-rotation').val(app.settings.scene.rotation);
-            $('#scene-cog').val(app.settings.scene.cog);
-            $('#scene-maxIdle').val(app.settings.scene.maxIdle);
-
-            /* Load zone data */
-            const aoiPts = app.settings.scene.aoi_polygon;
-            aoiPolygons = Array.isArray(aoiPts) && aoiPts.length >= 3
-                ? [{ id: 1, name: 'AOI', active: true, polygon: aoiPts }]
-                : [];
-            exclusions = Array.isArray(app.settings.scene.exclusions)
-                ? JSON.parse(JSON.stringify(app.settings.scene.exclusions))
-                : [];
-
-            PlayVideo(aspectRatio, app.settings.scene.rotation);
-            initPolyEditor();
-            switchTab('aoi');
-            updateAoiStatus();
-            renderExclList();
+            await DataQLens.load(app);
+            showLensSettings();
 
             renderLabelSelector(
                 (app.status && app.status.detections && Array.isArray(app.status.detections.labels))
@@ -239,6 +230,37 @@ $(document).ready(function () {
         error: () => showToast('The application is not running', 'danger')
     });
 });
+
+/* The scene settings, zones and video of the selected lens */
+function showLensSettings() {
+    $('#scene-confidence').val(app.settings.scene.confidence);
+    $('#scene-rotation').val(app.settings.scene.rotation);
+    $('#scene-cog').val(app.settings.scene.cog);
+    $('#scene-maxIdle').val(app.settings.scene.maxIdle);
+
+    /* Load zone data */
+    const aoiPts = app.settings.scene.aoi_polygon;
+    aoiPolygons = Array.isArray(aoiPts) && aoiPts.length >= 3
+        ? [{ id: 1, name: 'AOI', active: true, polygon: aoiPts }]
+        : [];
+    exclusions = Array.isArray(app.settings.scene.exclusions)
+        ? JSON.parse(JSON.stringify(app.settings.scene.exclusions))
+        : [];
+
+    PlayVideo(DataQLens.aspect(), app.settings.scene.rotation);
+    if (!polyEditor) initPolyEditor();
+    switchTab(activeTab);
+    updateAoiStatus();
+    renderExclList();
+}
+
+async function changeLens() {
+    showDetections([]);
+    if (feed) feed.reset();
+    if (!await DataQLens.load(app)) return;
+    showLensSettings();
+    if (knownLabels.length) buildLabelSelector(knownLabels);
+}
 
 function setPublishToolsVisible(enabled) {
     const tools = document.getElementById('zoneEditorColumn');
@@ -416,11 +438,9 @@ $('#btn-save-zones').click(function () {
         return { id: z.id, name: z.name, active: z.active !== false, polygon: z.polygon || [] };
     });
 
-    $.ajax({ type: 'POST', url: 'settings', contentType: 'application/json',
-        data: JSON.stringify({ scene: app.settings.scene }),
-        success: function () { showToast('Zones saved', 'info'); },
-        error:   function () { showToast('Save failed', 'danger'); }
-    });
+    DataQLens.save({ scene: app.settings.scene })
+        .done(function () { showToast('Zones saved', 'info'); })
+        .fail(function () { showToast('Save failed', 'danger'); });
 });
 
 $('#btn-save').click(function () {
@@ -428,19 +448,17 @@ $('#btn-save').click(function () {
     app.settings.scene.rotation   = parseInt($('#scene-rotation').val());
     app.settings.scene.cog        = parseInt($('#scene-cog').val());
     app.settings.scene.maxIdle    = parseInt($('#scene-maxIdle').val());
-    $.ajax({ type: 'POST', url: 'settings', contentType: 'application/json',
-        data: JSON.stringify({ scene: app.settings.scene }),
-        success: function () { showToast('Settings saved', 'info'); },
-        error:   function () { showToast('Save failed', 'danger'); }
-    });
+    DataQLens.save({ scene: app.settings.scene })
+        .done(function () { showToast('Settings saved', 'info'); })
+        .fail(function () { showToast('Save failed', 'danger'); });
 });
 
 /* ── Labels ──────────────────────────────────────────────────────── */
 function buildLabelSelector(labels) {
+    knownLabels = labels;
     new LabelSelector('labelSelector', labels, app.settings.scene.ignoreClass || [], function (sel) {
         app.settings.scene.ignoreClass = sel;
-        $.ajax({ type: 'POST', url: 'settings', contentType: 'application/json',
-            data: JSON.stringify({ scene: app.settings.scene }) });
+        DataQLens.save({ scene: app.settings.scene });
     });
 }
 
@@ -505,13 +523,15 @@ function PlayVideo(aspect, rotation) {
     if (rotation === 90 || rotation === 270) { var t = w; w = h; h = t; }
     $('#video-view').css({ width: w + 'px', height: h + 'px' });
     var sec = (location.protocol === 'https:') ? ' secure=true' : '';
-    $('#video').append('<media-stream-player hostname="' + window.location.hostname + '"' + sec
+    $('#video').empty().append('<media-stream-player hostname="' + window.location.hostname + '"' + sec
+        + DataQLens.cameraAttr()
         + ' format="RTP_H264" compression="40" audio="0" resolution="' + vw + 'x' + vh
         + '" variant="basic" autoplay></media-stream-player>');
-    window.addEventListener('resize', function () {
-        if (polyEditor) polyEditor.redraw(drawDetections);
-    });
 }
+
+window.addEventListener('resize', function () {
+    if (polyEditor) polyEditor.redraw(drawDetections);
+});
 
 /* ── Utilities ───────────────────────────────────────────────────── */
 function escHtml(s) {

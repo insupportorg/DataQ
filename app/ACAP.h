@@ -160,6 +160,15 @@ int ACAP_Set_Config(const char* service, cJSON* serviceSettings);
  */
 cJSON* ACAP_Get_Config(const char* service);
 
+/* Serialize access to the settings tree with FastCGI settings updates.
+ * The lock is recursive because updates invoke configuration callbacks. */
+void ACAP_Settings_Lock(void);
+void ACAP_Settings_Unlock(void);
+
+/* Called under the settings lock before persisting a staged HTTP update.
+ * Returning zero aborts the save. */
+void ACAP_Settings_Set_Prepare(int (*prepare)(cJSON* settings));
+
 /**
  * @brief Clean up all ACAP resources and stop background threads.
  *

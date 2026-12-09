@@ -3,7 +3,7 @@
 Runs the production VOD_Data and update_trackers on a fake clock with a minimal GLib, and reads
 the tracker messages they publish.
 """
-from native_harness import APP, function, run
+from native_harness import APP, LENS_PAYLOAD, function, run
 
 source = (APP / "ObjectDetection.c").read_text(encoding="utf-8-sig")
 start_marker = "#define LOG_TRACE(fmt, args...) {}"
@@ -138,11 +138,11 @@ static void g_mutex_lock(GMutex *m) { CHECK(!m->locked); m->locked = 1; }
 static void g_mutex_unlock(GMutex *m) { CHECK(m->locked); m->locked = 0; }
 static void g_main_context_invoke(void *context, GSourceFunc function, gpointer data) { (void)context; function(data); }
 static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return NULL; }
-''' + body + r'''
+''' + LENS_PAYLOAD + body + r'''
 
 static cJSON *PathCache;
 static double ACAP_DEVICE_Timestamp(void) { return fake_now; }
-static int GeoSpace_transform(int x, int y, double *lat, double *lon) { return 0; }
+static int GeoSpace_transform(int lens, int x, int y, double *lat, double *lon) { return 0; }
 ''' + paths + r'''
 
 typedef struct {
@@ -198,7 +198,7 @@ static void classified_frame_at(double now, const char *id, float confidence, in
     object.active = true;
     object.updated = updated;
     fake_now = now;
-    VOD_Data(&object, 1, NULL);
+    VOD_Data(1, &object, 1, NULL);
 }
 static void frame_at(double now, const char *id, float confidence, int x, int y, bool updated) {
     classified_frame_at(now, id, confidence, x, y, updated, "human", NULL);
@@ -207,12 +207,13 @@ static void end_at(double now, const char *id) {
     vod_object_t object = {0};
     strncpy(object.id, id, sizeof(object.id) - 1);
     fake_now = now;
-    VOD_Data(&object, 1, NULL);
+    VOD_Data(1, &object, 1, NULL);
 }
 static void timer_at(double now) { fake_now = now; update_trackers(NULL); }
 static void configure(const char *json) {
     cJSON *scene = cJSON_Parse(json);
-    ObjectDetection_Config(scene);   /* not freed: the label filter points into it, as into settings */
+    ObjectDetection_Config(1, scene, NULL);
+    cJSON_Delete(scene);   /* the lens keeps its own copy of the ignore list */
     count = 0;
 }
 
@@ -347,7 +348,9 @@ int main(void) {
 
     /* A scene change ends every object once, and starts every object over */
     count = 0;
-    ObjectDetection_Config(cJSON_Parse("{\"confidence\":60}"));
+    cJSON *scene = cJSON_Parse("{\"confidence\":60}");
+    ObjectDetection_Config(1, scene, NULL);
+    cJSON_Delete(scene);
     CHECK(count == 1 && !messages[0].active && strcmp(messages[0].id, "4") == 0);
     count = 0;
     frame_at(c + 1000, "4", 40, 400, 400, true);
@@ -460,6 +463,7 @@ int main(void) {
     CHECK(cJSON_GetObjectItem(path, "timestamp")->valuedouble == fast + 30100);
     CHECK(cJSON_GetObjectItem(path, "bx")->valueint == 525);
     CHECK(cJSON_GetObjectItem(path, "confidence")->valueint == 70);
+    CHECK(cJSON_GetObjectItem(path, "lens")->valueint == 0);   /* lens 1, from the tracker message */
     cJSON_Delete(completed_paths);
     cJSON_Delete(PathCache);
 

@@ -11,6 +11,7 @@
     <script src="js/media-stream-player.min.js"></script>
     <script src="js/paho-mqtt-min.js"></script>
     <script src="js/areaselect.js"></script>
+    <script src="js/lens.js"></script>
 </head>
 
 <body>
@@ -40,12 +41,15 @@
                     <!-- Main Card -->
                     <div class="card mt-3">
                         <div class="card-header d-flex justify-content-between align-items-center">
-                            <h5 class="card-title mb-0">Detection Management</h5>
+                            <div class="d-flex align-items-center gap-3">
+                                <h5 class="card-title mb-0">Detection Management</h5>
+                                <div id="lensSelect" style="display:none"></div>
+                            </div>
                             <div id="connectionStatus" class="connection-status">
                                 <span id="statusMessage">Connected</span>
                             </div>
                         </div>
-                        <div class="card-body p-0">
+                        <div id="lensSettings" class="card-body p-0" inert>
                             <div class="row g-0">
                                 <!-- Left: Video + Overlay -->
                                 <div class="col-lg-8 col-md-7 p-3">
@@ -250,6 +254,7 @@
                         <ul class="mb-0">
                             <li>Predictions are estimates and may not be accurate for objects that change speed or direction while occluded.</li>
                             <li><strong>Changing this setting requires an ACAP restart</strong> to take effect.</li>
+                            <li>On a multilens camera it applies to every lens.</li>
                             <li>May slightly increase CPU usage on the camera.</li>
                         </ul>
                     </div>
@@ -267,6 +272,9 @@ let width = 800;
 let height = 450;
 let paths = [];
 let areaSelector = null;
+/* Tracker predictions apply to the whole camera: they are kept in lens 1's
+ * scene (app.settings before DataQLens.load), whichever lens is shown */
+let predictionsOff = true;
 
 $(document).ready(function() {
     $.ajax({
@@ -274,34 +282,13 @@ $(document).ready(function() {
         url: 'app',
         dataType: 'json',
         cache: false,
-        success: function(app) {
+        success: async function(app) {
             appData = app;
+            predictionsOff = app.settings.scene.tracker_confidence !== false;
             document.title = app.manifest.acapPackageConf.setup.friendlyName;
             $('.sidebar-heading').text(app.manifest.acapPackageConf.setup.friendlyName);
 
-            const aspectRatio = app.device.aspect || '16:9';
-
-            // Load tracker predictions
-            $('#tracker-predictions-switch').prop('checked', !app.settings.scene.tracker_confidence);
-
-            // Load cut-off area
-            const cutoffSettings = app.settings.scene.cutoff || {};
-            $('#cutoff-enable-switch').prop('checked', cutoffSettings.active || false);
-            if (cutoffSettings.active) $('#cutoff-controls').show();
-
-            // Load stitch settings
-            const stitchSettings = app.settings.stitch || {};
-            $('#stitch-enable-switch').prop('checked', stitchSettings.active || false);
-            $('#stitch-duration').val(stitchSettings.duration || 4);
-            $('#stitch-angle-threshold').val(stitchSettings.angle_threshold || 40);
-            $('#stitch-allow-class-switch').prop('checked', stitchSettings.allow_class_switch || false);
-            if (stitchSettings.active) $('#stitch-controls').show();
-
-            // Load size filter
-            $('#scene-minWidth').val(app.settings.scene.minWidth || 10);
-            $('#scene-minHeight').val(app.settings.scene.minHeight || 10);
-            $('#scene-maxWidth').val(app.settings.scene.maxWidth || 800);
-            $('#scene-maxHeight').val(app.settings.scene.maxHeight || 800);
+            DataQLens.init(app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
 
             // Connect to MQTT if available
             if (app.status.mqtt.connected) {
@@ -312,9 +299,6 @@ $(document).ready(function() {
                     showToast("DataQ is not connected to a broker. Please go to MQTT Settings", "warning");
                 }, 100);
             }
-
-            // Setup video
-            PlayVideo(aspectRatio, app.settings.scene.rotation);
 
             // Setup area selector
             const areaModes = [
@@ -329,22 +313,8 @@ $(document).ready(function() {
                 minHeight: 50
             });
 
-            const stitchArea = {
-                x1: stitchSettings.x1 || 250,
-                y1: stitchSettings.y1 || 250,
-                x2: stitchSettings.x2 || 750,
-                y2: stitchSettings.y2 || 750
-            };
-
-            const cutoffArea = {
-                x1: cutoffSettings.x1 || 50,
-                y1: cutoffSettings.y1 || 50,
-                x2: cutoffSettings.x2 || 950,
-                y2: cutoffSettings.y2 || 950
-            };
-
-            areaSelector.setAreas({ stitch: stitchArea, cutoff: cutoffArea });
-            areaSelector.hideAreas();
+            // The scene and stitch settings are the selected lens's
+            await changeLens();
 
             window.addEventListener('resize', function() { areaSelector.resizeCanvas(); });
         },
@@ -356,8 +326,7 @@ $(document).ready(function() {
     // Tracker predictions switch
     $('#tracker-predictions-switch').on('change', function() {
         if (!appData) return;
-        appData.settings.scene.tracker_confidence = !$(this).is(':checked');
-        saveSceneSettings();
+        saveTrackerPredictions($(this).is(':checked'));
     });
 
     // Cut-off area enable switch
@@ -433,30 +402,110 @@ $(document).ready(function() {
     });
 });
 
+/* The controls, areas and video of the selected lens */
+function showLensSettings() {
+    const app = appData;
+
+    // Load tracker predictions (the camera's, from lens 1)
+    $('#tracker-predictions-switch').prop('checked', !predictionsOff);
+
+    // Load cut-off area
+    const cutoffSettings = app.settings.scene.cutoff || {};
+    $('#cutoff-enable-switch').prop('checked', cutoffSettings.active || false);
+    $('#cutoff-controls').toggle(!!cutoffSettings.active);
+
+    // Load stitch settings
+    const stitchSettings = app.settings.stitch || {};
+    $('#stitch-enable-switch').prop('checked', stitchSettings.active || false);
+    $('#stitch-duration').val(stitchSettings.duration || 4);
+    $('#stitch-angle-threshold').val(stitchSettings.angle_threshold ?? 40);
+    $('#stitch-allow-class-switch').prop('checked', stitchSettings.allow_class_switch || false);
+    $('#stitch-controls').toggle(!!stitchSettings.active);
+
+    // Load size filter
+    $('#scene-minWidth').val(app.settings.scene.minWidth || 10);
+    $('#scene-minHeight').val(app.settings.scene.minHeight || 10);
+    $('#scene-maxWidth').val(app.settings.scene.maxWidth || 800);
+    $('#scene-maxHeight').val(app.settings.scene.maxHeight || 800);
+
+    // Setup video
+    PlayVideo(DataQLens.aspect(), app.settings.scene.rotation);
+
+    const stitchArea = {
+        x1: stitchSettings.x1 ?? 250,
+        y1: stitchSettings.y1 ?? 250,
+        x2: stitchSettings.x2 ?? 750,
+        y2: stitchSettings.y2 ?? 750
+    };
+
+    const cutoffArea = {
+        x1: cutoffSettings.x1 ?? 50,
+        y1: cutoffSettings.y1 ?? 50,
+        x2: cutoffSettings.x2 ?? 950,
+        y2: cutoffSettings.y2 ?? 950
+    };
+
+    areaSelector.setAreas({ stitch: stitchArea, cutoff: cutoffArea });
+    areaSelector.hideAreas();
+}
+
+/* Another lens: its own settings, areas, paths and video */
+async function changeLens() {
+    const content = document.getElementById('lensSettings');
+    const requested = DataQLens.current();
+    content.inert = true;
+    $('#video-view').css('visibility', 'hidden');
+    areaSelector.hideAreas();
+    paths = [];
+    DrawPaths();
+    if (!await DataQLens.load(appData)) return;
+    if (DataQLens.current() !== requested) {
+        paths = [];
+        DrawPaths();
+    }
+    showLensSettings();
+    $('#video-view').css('visibility', 'visible');
+    content.inert = false;
+}
+
 function saveSceneSettings() {
     if (!appData) return;
     const payload = { scene: appData.settings.scene };
-    $.ajax({
-        type: "POST",
-        url: 'settings',
-        contentType: 'application/json',
-        data: JSON.stringify(payload),
-        success: () => showToast('Settings updated', 'info'),
-        error: () => showToast('Settings update failed', 'danger')
-    });
+    DataQLens.save(payload)
+        .done(() => showToast('Settings updated', 'info'))
+        .fail(() => showToast('Settings update failed', 'danger'));
+}
+
+/* Saves tracker predictions in lens 1's scene, also while another lens is shown */
+function saveTrackerPredictions(enabled) {
+    const done = () => { predictionsOff = !enabled; showToast('Settings updated', 'info'); };
+    const failed = () => {
+        $('#tracker-predictions-switch').prop('checked', !predictionsOff);
+        showToast('Settings update failed', 'danger');
+    };
+    if (DataQLens.current() === 1) {
+        appData.settings.scene.tracker_confidence = !enabled;
+        DataQLens.save({ scene: appData.settings.scene }).done(done).fail(failed);
+        return;
+    }
+    $.ajax({ type: 'GET', url: 'lens?id=1', dataType: 'json', cache: false, timeout: 5000 })
+        .done(function (lens1) {
+            if (!lens1 || !lens1.scene) return failed();
+            lens1.scene.tracker_confidence = !enabled;
+            $.ajax({ type: 'POST', url: 'lens?id=1', contentType: 'application/json',
+                     data: JSON.stringify({ scene: lens1.scene }) })
+                .done(done).fail(failed);
+        })
+        .fail(failed);
 }
 
 function saveStitchSettings() {
     if (!appData) return;
+    if (!appData.settings.stitch) appData.settings.stitch = {};
     const payload = { stitch: appData.settings.stitch };
-    $.ajax({
-        type: "POST",
-        url: 'settings',
-        contentType: 'application/json',
-        data: JSON.stringify(payload),
-        success: () => showToast('Stitch settings updated', 'info'),
-        error: () => showToast('Stitch settings update failed', 'danger')
-    });
+    DataQLens.save(payload)
+        .done(() => showToast('Stitch settings updated', 'info'))
+        .fail(() => showToast('Stitch settings update failed', 'danger'));
 }
 
 function ConnectWebSocketClient() {
@@ -532,7 +581,7 @@ function onConnectionLost(responseObject) {
 
 function onMessageArrived(message) {
     var payload = JSON.parse(message.payloadString);
-    if (!payload) return;
+    if (!payload || !DataQLens.matches(payload)) return;   // another lens
 
     // Add new path to array (keep last 10)
     paths.unshift(payload);
@@ -598,10 +647,11 @@ function PlayVideo(aspect, rotation) {
     var secureConnection = "";
     if (location.protocol === 'https:') secureConnection = " secure=true";
     var player = '<media-stream-player hostname="' + window.location.hostname + '"' + secureConnection
+        + DataQLens.cameraAttr()
         + ' format="RTP_H264" compression="40" audio="0"'
         + ' resolution="' + videoWidth + 'x' + videoHeight + '"'
         + ' variant="basic" autoplay></media-stream-player>';
-    $("#video").append(player);
+    $("#video").empty().append(player);
 }
 
 function showToast(message, type = 'danger') {

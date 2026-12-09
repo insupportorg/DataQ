@@ -18,6 +18,7 @@
 #include "cJSON.h"
 #include "ACAP.h"
 #include "VOD.h"
+#include "Lens.h"
 
 #define LOG(fmt, args...) { syslog(LOG_INFO, fmt, ## args); printf(fmt, ## args); }
 #define LOG_WARN(fmt, args...) { syslog(LOG_WARNING, fmt, ## args); printf(fmt, ## args); }
@@ -113,29 +114,11 @@ typedef struct {
     od_attribute_t *attributes; // Dynamically allocated array
     size_t num_attributes;      // Number of attributes
     bool active;
+    int lens;                   // 1-based lens the object is seen on
 } detection_cache_entry_t;
 
 // ---- THREAD SAFETY ----
 static GMutex detection_mutex;
-
-static GHashTable *detectionCache = NULL;
-
-static int config_tracker_confidence = 1;
-static int config_min_confidence = 50;
-static int config_cog = 0;
-static int config_rotation = 0;
-static double config_aspect = 1.0;
-static int config_max_idle = 0;
-static int config_min_height = 10;
-static int config_max_height = 800;
-static int config_min_width = 10;
-static int config_max_width = 800;
-static int config_hanging_objects = 0;
-static int config_cutoff_active = 0;   // 0 = disabled, 1 = enabled
-static int config_cutoff_x1 = 50;
-static int config_cutoff_y1 = 50;
-static int config_cutoff_x2 = 950;
-static int config_cutoff_y2 = 950;
 
 /* ── Polygon AOI and Exclusion Zones ─────────────────────────────── */
 typedef struct { int x, y; } od_poly_pt_t;
@@ -143,16 +126,44 @@ typedef struct { int x, y; } od_poly_pt_t;
 #define OD_MAX_POLY_PTS    32
 #define OD_MAX_EXCLUSIONS   8
 
-static od_poly_pt_t config_aoi_pts[OD_MAX_POLY_PTS];
-static int          config_aoi_n = 0;   /* 0 = no AOI filter (full frame) */
-
 typedef struct {
     od_poly_pt_t pts[OD_MAX_POLY_PTS];
     int          n;
 } od_exclusion_t;
 
-static od_exclusion_t config_exclusions[OD_MAX_EXCLUSIONS];
-static int            config_exclusion_count = 0;
+/* ── Per-lens scene and tracker cache ────────────────────────────── */
+/* Each lens has its own view, so its own scene filters and its own cache: a frame
+ * from one lens never ages, lists or ends the objects of another. */
+typedef struct {
+    GHashTable *cache;          /* id -> detection_cache_entry_t */
+    int min_confidence;
+    int cog;
+    int rotation;
+    double aspect;              /* Frame width / height after rotation */
+    int max_idle;
+    int min_height, max_height, min_width, max_width;
+    int cutoff_active;          /* 0 = disabled, 1 = enabled */
+    int cutoff_x1, cutoff_y1, cutoff_x2, cutoff_y2;
+    od_poly_pt_t aoi_pts[OD_MAX_POLY_PTS];
+    int aoi_n;                  /* 0 = no AOI filter (full frame) */
+    od_exclusion_t exclusions[OD_MAX_EXCLUSIONS];
+    int exclusion_count;
+    cJSON *blacklist;           /* Own copy of the scene's ignoreClass */
+} od_lens_t;
+
+#define OD_LENS_DEFAULTS { NULL, 50, 0, 0, 1.0, 0, 10, 800, 10, 800, 0, 50, 50, 950, 950 }
+static od_lens_t g_lens[VOD_MAX_LENSES + 1] = {   /* Indexed by lens; slot 0 is unused. One per slot */
+    OD_LENS_DEFAULTS, OD_LENS_DEFAULTS, OD_LENS_DEFAULTS, OD_LENS_DEFAULTS, OD_LENS_DEFAULTS,
+    OD_LENS_DEFAULTS, OD_LENS_DEFAULTS, OD_LENS_DEFAULTS, OD_LENS_DEFAULTS
+};
+
+static int od_valid_lens(int lens) {
+    return lens >= 1 && lens <= VOD_MAX_LENSES;
+}
+
+static od_lens_t *od_lens(int lens) {
+    return &g_lens[od_valid_lens(lens) ? lens : 1];
+}
 
 /* Ray-casting PIP test in 0-1000 canvas space */
 static int od_point_in_poly(int px, int py, const od_poly_pt_t *pts, int n) {
@@ -166,8 +177,6 @@ static int od_point_in_poly(int px, int py, const od_poly_pt_t *pts, int n) {
     }
     return inside;
 }
-
-static cJSON* config_blacklist = 0;
 
 static ObjectDetection_Callback detectionsCallback = 0;
 static TrackerDetection_Callback trackerCallback = 0;
@@ -251,12 +260,12 @@ static float calc_distance(int x1, int y1, int x2, int y2) {
     return sqrtf((float)(dx * dx + dy * dy));
 }
 
-static int ObjectDetection_Blacklisted(const char* label) {
-    if (!config_blacklist || !label)
+static int ObjectDetection_Blacklisted(const od_lens_t *L, const char* label) {
+    if (!L->blacklist || !label)
         return 0;
-    cJSON* item = config_blacklist->child;
+    cJSON* item = L->blacklist->child;
     while (item) {
-        if (strcmp(label, item->valuestring) == 0)
+        if (item->valuestring && strcmp(label, item->valuestring) == 0)
             return 1;
         item = item->next;
     }
@@ -355,43 +364,44 @@ static void rotate_bbox(int x, int y, int w, int h, int *rx, int *ry, int *rw, i
  * that swaps the config, so no frame is processed with the new config against
  * trackers from the old one. The reset's callbacks are queued for the main loop
  * (see od_queue_callbacks), as a scene POST runs on the FastCGI thread.       */
-static void od_reset_locked(void);
+static void od_reset_locked(od_lens_t *L);
 static void od_flush_callbacks(void);
 
-void ObjectDetection_Config(cJSON* data) {
+void ObjectDetection_Config(int lens, cJSON* data, const char* aspect) {
     g_mutex_lock(&detection_mutex);
     LOG_TRACE("%s: Entry\n", __func__);
-    if (!data) {
+    if (!data || !od_valid_lens(lens)) {
         LOG_WARN("%s: Invalid input\n", __func__);
         g_mutex_unlock(&detection_mutex);
         return;
     }
+    od_lens_t *L = od_lens(lens);
 
-    config_min_confidence = cJSON_GetObjectItem(data, "confidence") ? cJSON_GetObjectItem(data, "confidence")->valueint : 40;
-    config_cog = cJSON_GetObjectItem(data, "cog") ? cJSON_GetObjectItem(data, "cog")->valueint : 0;
-    config_rotation = cJSON_GetObjectItem(data, "rotation") ? cJSON_GetObjectItem(data, "rotation")->valueint : 0;
-    config_aspect = od_frame_aspect(ACAP_DEVICE_Prop("aspect"), config_rotation);
-    config_tracker_confidence = cJSON_GetObjectItem(data, "tracker_confidence") ? cJSON_GetObjectItem(data, "tracker_confidence")->valueint : 1;
-    config_max_idle = cJSON_GetObjectItem(data, "maxIdle") ? cJSON_GetObjectItem(data, "maxIdle")->valueint : 0;
-    config_blacklist = cJSON_GetObjectItem(data, "ignoreClass") ? cJSON_GetObjectItem(data, "ignoreClass") : cJSON_CreateArray();
-    config_min_height = cJSON_GetObjectItem(data, "minHeight") ? cJSON_GetObjectItem(data, "minHeight")->valueint : 10;
-    config_max_height = cJSON_GetObjectItem(data, "maxHeight") ? cJSON_GetObjectItem(data, "maxHeight")->valueint : 800;
-    config_min_width = cJSON_GetObjectItem(data, "minWidth") ? cJSON_GetObjectItem(data, "minWidth")->valueint : 10;
-    config_max_width = cJSON_GetObjectItem(data, "maxWidth") ? cJSON_GetObjectItem(data, "maxWidth")->valueint : 800;
-    config_hanging_objects = 0;
+    L->min_confidence = cJSON_GetObjectItem(data, "confidence") ? cJSON_GetObjectItem(data, "confidence")->valueint : 40;
+    L->cog = cJSON_GetObjectItem(data, "cog") ? cJSON_GetObjectItem(data, "cog")->valueint : 0;
+    L->rotation = cJSON_GetObjectItem(data, "rotation") ? cJSON_GetObjectItem(data, "rotation")->valueint : 0;
+    L->aspect = od_frame_aspect(aspect ? aspect : ACAP_DEVICE_Prop("aspect"), L->rotation);
+    L->max_idle = cJSON_GetObjectItem(data, "maxIdle") ? cJSON_GetObjectItem(data, "maxIdle")->valueint : 0;
+    cJSON *ignore = cJSON_GetObjectItem(data, "ignoreClass");
+    if (L->blacklist) cJSON_Delete(L->blacklist);
+    L->blacklist = ignore ? cJSON_Duplicate(ignore, 1) : NULL;
+    L->min_height = cJSON_GetObjectItem(data, "minHeight") ? cJSON_GetObjectItem(data, "minHeight")->valueint : 10;
+    L->max_height = cJSON_GetObjectItem(data, "maxHeight") ? cJSON_GetObjectItem(data, "maxHeight")->valueint : 800;
+    L->min_width = cJSON_GetObjectItem(data, "minWidth") ? cJSON_GetObjectItem(data, "minWidth")->valueint : 10;
+    L->max_width = cJSON_GetObjectItem(data, "maxWidth") ? cJSON_GetObjectItem(data, "maxWidth")->valueint : 800;
     cJSON *cutoff = cJSON_GetObjectItem(data, "cutoff");
     if (cutoff) {
-        config_cutoff_active = cJSON_GetObjectItem(cutoff, "active") ? cJSON_IsTrue(cJSON_GetObjectItem(cutoff, "active")) : 0;
-        config_cutoff_x1 = cJSON_GetObjectItem(cutoff, "x1") ? cJSON_GetObjectItem(cutoff, "x1")->valueint : 50;
-        config_cutoff_y1 = cJSON_GetObjectItem(cutoff, "y1") ? cJSON_GetObjectItem(cutoff, "y1")->valueint : 50;
-        config_cutoff_x2 = cJSON_GetObjectItem(cutoff, "x2") ? cJSON_GetObjectItem(cutoff, "x2")->valueint : 950;
-        config_cutoff_y2 = cJSON_GetObjectItem(cutoff, "y2") ? cJSON_GetObjectItem(cutoff, "y2")->valueint : 950;
+        L->cutoff_active = cJSON_GetObjectItem(cutoff, "active") ? cJSON_IsTrue(cJSON_GetObjectItem(cutoff, "active")) : 0;
+        L->cutoff_x1 = cJSON_GetObjectItem(cutoff, "x1") ? cJSON_GetObjectItem(cutoff, "x1")->valueint : 50;
+        L->cutoff_y1 = cJSON_GetObjectItem(cutoff, "y1") ? cJSON_GetObjectItem(cutoff, "y1")->valueint : 50;
+        L->cutoff_x2 = cJSON_GetObjectItem(cutoff, "x2") ? cJSON_GetObjectItem(cutoff, "x2")->valueint : 950;
+        L->cutoff_y2 = cJSON_GetObjectItem(cutoff, "y2") ? cJSON_GetObjectItem(cutoff, "y2")->valueint : 950;
     } else {
-        config_cutoff_active = 0;
+        L->cutoff_active = 0;
     }
 
     /* ── Polygon AOI ──────────────────────────────────────────────── */
-    config_aoi_n = 0;
+    L->aoi_n = 0;
     cJSON *aoi_poly = cJSON_GetObjectItem(data, "aoi_polygon");
     if (aoi_poly && cJSON_IsArray(aoi_poly)) {
         int n = cJSON_GetArraySize(aoi_poly);
@@ -401,14 +411,14 @@ void ObjectDetection_Config(cJSON* data) {
             if (!pt) continue;
             cJSON *xi = cJSON_GetObjectItem(pt, "x");
             cJSON *yi = cJSON_GetObjectItem(pt, "y");
-            config_aoi_pts[i].x = xi ? xi->valueint : 0;
-            config_aoi_pts[i].y = yi ? yi->valueint : 0;
+            L->aoi_pts[i].x = xi ? xi->valueint : 0;
+            L->aoi_pts[i].y = yi ? yi->valueint : 0;
         }
-        config_aoi_n = n;
+        L->aoi_n = n;
     }
     /* Backward compat: convert old rectangle AOI to polygon if no polygon set */
-    if (config_aoi_n < 3) {
-        config_aoi_n = 0;
+    if (L->aoi_n < 3) {
+        L->aoi_n = 0;
         cJSON *aoi = cJSON_GetObjectItem(data, "aoi");
         if (aoi) {
             int x1 = cJSON_GetObjectItem(aoi,"x1") ? cJSON_GetObjectItem(aoi,"x1")->valueint : 0;
@@ -417,17 +427,17 @@ void ObjectDetection_Config(cJSON* data) {
             int y2 = cJSON_GetObjectItem(aoi,"y2") ? cJSON_GetObjectItem(aoi,"y2")->valueint : 1000;
             /* Only set if it restricts anything */
             if (!(x1 <= 0 && y1 <= 0 && x2 >= 1000 && y2 >= 1000)) {
-                config_aoi_pts[0].x = x1; config_aoi_pts[0].y = y1;
-                config_aoi_pts[1].x = x2; config_aoi_pts[1].y = y1;
-                config_aoi_pts[2].x = x2; config_aoi_pts[2].y = y2;
-                config_aoi_pts[3].x = x1; config_aoi_pts[3].y = y2;
-                config_aoi_n = 4;
+                L->aoi_pts[0].x = x1; L->aoi_pts[0].y = y1;
+                L->aoi_pts[1].x = x2; L->aoi_pts[1].y = y1;
+                L->aoi_pts[2].x = x2; L->aoi_pts[2].y = y2;
+                L->aoi_pts[3].x = x1; L->aoi_pts[3].y = y2;
+                L->aoi_n = 4;
             }
         }
     }
 
     /* ── Exclusion Zones ──────────────────────────────────────────── */
-    config_exclusion_count = 0;
+    L->exclusion_count = 0;
     cJSON *exclusions = cJSON_GetObjectItem(data, "exclusions");
     if (exclusions && cJSON_IsArray(exclusions)) {
         int ne = cJSON_GetArraySize(exclusions);
@@ -442,7 +452,7 @@ void ObjectDetection_Config(cJSON* data) {
             int np = cJSON_GetArraySize(poly);
             if (np < 3) continue;
             if (np > OD_MAX_POLY_PTS) np = OD_MAX_POLY_PTS;
-            od_exclusion_t *ex = &config_exclusions[config_exclusion_count];
+            od_exclusion_t *ex = &L->exclusions[L->exclusion_count];
             ex->n = np;
             for (int j = 0; j < np; j++) {
                 cJSON *pt = cJSON_GetArrayItem(poly, j);
@@ -452,18 +462,10 @@ void ObjectDetection_Config(cJSON* data) {
                 ex->pts[j].x = xi ? xi->valueint : 0;
                 ex->pts[j].y = yi ? yi->valueint : 0;
             }
-            config_exclusion_count++;
+            L->exclusion_count++;
         }
     }
-/*	
-    cJSON *significantMovement = cJSON_GetObjectItem(data, "significantMovement");
-    if (significantMovement) {
-		config_significan_upperArea = cJSON_GetObjectItem(significantMovement, "upperArea") ? cJSON_GetObjectItem(significantMovement, "upperArea")->valueint : 30;
-		config_significan_lowerArea = cJSON_GetObjectItem(significantMovement, "lowerArea") ? cJSON_GetObjectItem(significantMovement, "lowerArea")->valueint : 70;
-		config_significan_line = cJSON_GetObjectItem(significantMovement, "line") ? cJSON_GetObjectItem(significantMovement, "line")->valueint : 400;
-	}
-*/	
-    od_reset_locked();
+    od_reset_locked(L);
     LOG_TRACE("%s: Exit\n", __func__);
     g_mutex_unlock(&detection_mutex);
     od_flush_callbacks();
@@ -483,6 +485,7 @@ typedef struct {
  * the dispatch is queued onto the main loop. main() owns the default main
  * context from its first line, so this holds from startup on.                */
 typedef struct {
+    int lens;            /* Lens the detections list belongs to */
     cJSON *detections;   /* NULL when there is no detections callback to make */
     GList *trackers;     /* tracker_callback_data_t*, in dispatch order */
 } od_callback_batch_t;
@@ -492,7 +495,7 @@ static GQueue od_callback_queue = G_QUEUE_INIT;   /* guarded by detection_mutex 
 /* Call with detection_mutex held. Takes ownership of detections and trackers. The producers
  * g_list_prepend their tracker messages, so trackers is newest first: this turns it into
  * production order, so that e.g. a cut-off death goes out before the rebirth of the same id. */
-static void od_queue_callbacks(cJSON *detections, GList *trackers) {
+static void od_queue_callbacks(int lens, cJSON *detections, GList *trackers) {
     trackers = g_list_reverse(trackers);
     if (!detections && !trackers)
         return;
@@ -508,6 +511,7 @@ static void od_queue_callbacks(cJSON *detections, GList *trackers) {
         g_list_free(trackers);
         return;
     }
+    batch->lens = lens;
     batch->detections = detections;
     batch->trackers = trackers;
     g_queue_push_tail(&od_callback_queue, batch);
@@ -524,7 +528,7 @@ static gboolean od_dispatch_callbacks(gpointer user_data) {
         // Subscribers own the payloads they are given; drop those nobody takes
         if (batch->detections) {
             if (detectionsCallback)
-                detectionsCallback(batch->detections);
+                detectionsCallback(batch->detections, batch->lens);
             else
                 cJSON_Delete(batch->detections);
         }
@@ -590,6 +594,7 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
 	cJSON_AddNumberToObject(obj, "speed", entry->speed);
 	cJSON_AddNumberToObject(obj, "maxSpeed", entry->maxSpeed);
     cJSON_AddStringToObject(obj, "id", entry->id);
+    Lens_Add_To_Payload(obj, entry->lens > 0 ? entry->lens : 1);
     cJSON_AddBoolToObject(obj, "active", event != TRACKER_EXIT);
     for (size_t a = 0; a < entry->num_attributes; ++a) {
         if (strlen(entry->attributes[a].name) && strlen(entry->attributes[a].value)) {
@@ -642,7 +647,7 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
     *trackers = g_list_prepend(*trackers, cb_data);
 }
 
-static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
+static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList **tracker_list) {
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return NULL;
     GHashTableIter iter;
@@ -651,7 +656,7 @@ static cJSON* build_detections_json(GHashTable *cache, GList **tracker_list) {
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
         if (!entry || !entry->valid || !entry->class_name[0] || entry->sleep) continue;
-        bool active = entry->active && !(config_max_idle && entry->idle_duration > config_max_idle);
+        bool active = entry->active && !(L->max_idle && entry->idle_duration > L->max_idle);
         if (!active) {
             // End this path before a later frame can reuse the id on wake.
             queue_tracker(tracker_list, entry, TRACKER_EXIT);
@@ -783,9 +788,9 @@ void distinct_direction_change(detection_cache_entry_t *entry, int cx, int cy) {
     entry->prev_angle = cur_angle;
 }
 
-static bool inside_cutoff(int cx, int cy) {
-    return cx >= config_cutoff_x1 && cx <= config_cutoff_x2 &&
-           cy >= config_cutoff_y1 && cy <= config_cutoff_y2;
+static bool inside_cutoff(const od_lens_t *L, int cx, int cy) {
+    return cx >= L->cutoff_x1 && cx <= L->cutoff_x2 &&
+           cy >= L->cutoff_y1 && cy <= L->cutoff_y2;
 }
 
 // Admission and max_confidence belong to the VOD id. Movement and class scores
@@ -816,16 +821,23 @@ static void begin_segment(detection_cache_entry_t *entry, double now, int cx, in
     entry->class_confidence = 0;
 }
 
-static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user_data) {
+static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, void *user_data) {
     g_mutex_lock(&detection_mutex);
-    if (!detectionCache) {
-        detectionCache = g_hash_table_new_full(g_str_hash, g_str_equal, free, free_detection_cache_entry);
-        if (!detectionCache) {
+    if (!od_valid_lens(lens)) {
+        LOG_WARN("%s: Invalid lens %d\n", __func__, lens);
+        g_mutex_unlock(&detection_mutex);
+        return;
+    }
+    od_lens_t *L = od_lens(lens);
+    if (!L->cache) {
+        L->cache = g_hash_table_new_full(g_str_hash, g_str_equal, free, free_detection_cache_entry);
+        if (!L->cache) {
             LOG_WARN("Failed to allocate detectionCache");
             g_mutex_unlock(&detection_mutex);
             return;
         }
     }
+    GHashTable *detectionCache = L->cache;
     double now = get_epoch_ms();
     GHashTableIter iter;
     gpointer key, value;
@@ -845,14 +857,14 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             continue;
         }
         int rx, ry, rw, rh;
-        rotate_bbox(obj->x, obj->y, obj->w, obj->h, &rx, &ry, &rw, &rh, config_rotation);
+        rotate_bbox(obj->x, obj->y, obj->w, obj->h, &rx, &ry, &rw, &rh, L->rotation);
         int cx, cy;
-        if (config_cog == 0) {
+        if (L->cog == 0) {
             // Center of object
             cx = rx + rw / 2;
             cy = ry + rh / 2;
-        } else if (config_cog == 2) {
-            od_ceiling_cog(rx, ry, rw, rh, config_aspect, &cx, &cy);
+        } else if (L->cog == 2) {
+            od_ceiling_cog(rx, ry, rw, rh, L->aspect, &cx, &cy);
         } else {
             // Bottom-center (feet / wheels)
             cx = rx + rw / 2;
@@ -860,25 +872,25 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
         }
         const char *effective_label = detection_label(obj);
         /* Preserve raw-name filters from existing settings as well as the UI's published labels. */
-        if (ObjectDetection_Blacklisted(obj->class_name) || ObjectDetection_Blacklisted(effective_label))
+        if (ObjectDetection_Blacklisted(L, obj->class_name) || ObjectDetection_Blacklisted(L, effective_label))
             effective_label = NULL;
         bool eligible = effective_label != NULL;
         /* Polygon AOI: if defined, center must be inside */
-        if (eligible && config_aoi_n >= 3 && !od_point_in_poly(cx, cy, config_aoi_pts, config_aoi_n))
+        if (eligible && L->aoi_n >= 3 && !od_point_in_poly(cx, cy, L->aoi_pts, L->aoi_n))
             eligible = false;
         /* Exclusion zones: center must NOT be inside any active exclusion zone */
         if (eligible) {
-            for (int ez = 0; ez < config_exclusion_count; ez++) {
-                if (od_point_in_poly(cx, cy, config_exclusions[ez].pts, config_exclusions[ez].n)) {
+            for (int ez = 0; ez < L->exclusion_count; ez++) {
+                if (od_point_in_poly(cx, cy, L->exclusions[ez].pts, L->exclusions[ez].n)) {
                     eligible = false;
                     break;
                 }
             }
         }
         if (rw < 5 || rh < 5) eligible = false;
-        if (rw < config_min_width || rh < config_min_height) eligible = false;
-        if (rw > config_max_width || rh > config_max_height) eligible = false;
-        bool valid = eligible && obj->confidence >= config_min_confidence;
+        if (rw < L->min_width || rh < L->min_height) eligible = false;
+        if (rw > L->max_width || rh > L->max_height) eligible = false;
+        bool valid = eligible && obj->confidence >= L->min_confidence;
         detection_cache_entry_t *entry = (detection_cache_entry_t*)g_hash_table_lookup(detectionCache, obj->id);
         bool new_segment = !entry;
         float dist = 0;
@@ -889,6 +901,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
                 continue;
             }
             snprintf(entry->id, sizeof(entry->id), "%s", obj->id);
+            entry->lens = lens;
             char *keycopy = strdup(entry->id);
             if (!keycopy) {
                 free(entry);
@@ -897,8 +910,8 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
             g_hash_table_insert(detectionCache, keycopy, entry);
         } else {
             dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
-            bool left_cutoff = config_cutoff_active && entry->valid &&
-                               inside_cutoff(entry->cx, entry->cy) && !inside_cutoff(cx, cy);
+            bool left_cutoff = L->cutoff_active && entry->valid &&
+                               inside_cutoff(L, entry->cx, entry->cy) && !inside_cutoff(L, cx, cy);
             // Close with the last visible observation before this frame changes the entry.
             // An empty class suppresses repeats and any later exit while the id stays hidden.
             if (left_cutoff || !effective_label)
@@ -956,7 +969,7 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
     }
 
     // Build detections JSON (this also collects more tracker callbacks)
-    cJSON *detections_json = build_detections_json(detectionCache, &pending_tracker_callbacks);
+    cJSON *detections_json = build_detections_json(L, detectionCache, &pending_tracker_callbacks);
     cJSON *detections_payload = detections_json ? cJSON_Duplicate(detections_json, 1) : NULL;
     if (detections_json) cJSON_Delete(detections_json);
 
@@ -974,16 +987,18 @@ static void VOD_Data(const vod_object_t *objects, size_t num_objects, void *user
     }
     g_list_free(remove_list);
 
-    od_queue_callbacks(detections_payload, pending_tracker_callbacks);
+    od_queue_callbacks(lens, detections_payload, pending_tracker_callbacks);
     g_mutex_unlock(&detection_mutex);
     od_flush_callbacks();
 }
 
-/* Finalizes every tracked object and starts an empty cache. Call with
- * detection_mutex held; the callbacks are queued (od_queue_callbacks). */
-static void od_reset_locked(void) {
+/* Finalizes every tracked object of one lens and starts an empty cache for it.
+ * Call with detection_mutex held; the callbacks are queued (od_queue_callbacks). */
+static void od_reset_locked(od_lens_t *L) {
     GList *pending_tracker_callbacks = NULL;
     cJSON *detections_payload = NULL;
+    int lens = (int)(L - g_lens);
+    GHashTable *detectionCache = L->cache;
 
     if (detectionCache) {
         // Temporary hash table to hold valid objects for publishing
@@ -1004,85 +1019,84 @@ static void od_reset_locked(void) {
 
         // Build detections for valid objects. As they are all inactive now, this also builds
         // the final tracker message of each, once.
-        cJSON *detections_json = build_detections_json(validCache, &pending_tracker_callbacks);
+        cJSON *detections_json = build_detections_json(L, validCache, &pending_tracker_callbacks);
         detections_payload = detections_json ? cJSON_Duplicate(detections_json, 1) : NULL;
         if (detections_json) cJSON_Delete(detections_json);
 
         // Destroy the old cache
         g_hash_table_destroy(detectionCache);
-        detectionCache = NULL;
+        L->cache = NULL;
 
         // Destroy the temporary validCache (does not free keys/values)
         g_hash_table_destroy(validCache);
     }
 
     // Create a new empty cache
-    detectionCache = g_hash_table_new_full(g_str_hash, g_str_equal, free, free_detection_cache_entry);
+    L->cache = g_hash_table_new_full(g_str_hash, g_str_equal, free, free_detection_cache_entry);
 
-    od_queue_callbacks(detections_payload, pending_tracker_callbacks);
+    od_queue_callbacks(lens, detections_payload, pending_tracker_callbacks);
 }
 
 void ObjectDetection_Reset() {
     g_mutex_lock(&detection_mutex);
-    od_reset_locked();
+    for (int lens = 1; lens <= VOD_MAX_LENSES; ++lens)
+        if (g_lens[lens].cache) od_reset_locked(&g_lens[lens]);
     g_mutex_unlock(&detection_mutex);
     od_flush_callbacks();
 }
 
 gboolean update_trackers(gpointer user_data) {
     g_mutex_lock(&detection_mutex);
-    if( !detectionCache ) {
-        g_mutex_unlock(&detection_mutex);
-        return TRUE;
-    }
     double now = get_epoch_ms();
     GHashTableIter iter;
     gpointer key, value;
     GList *pending_callbacks = NULL;
 
-    g_hash_table_iter_init(&iter, detectionCache);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
-        // Stale-track reaper: no scene has mentioned this id within the timeout.
-        // Finalize it (active=false) so downstream consumers clear it, then evict it.
-        // A listed repeat refreshes last_listed, so a camera that still has the id
-        // does not die here and come back as a new birth.
-        if (tracker_is_stale(entry, now)) {
-            if( entry->valid && entry->active ) {
-                note_listed_repeat(entry, now);
-                queue_tracker(&pending_callbacks, entry, TRACKER_EXIT);
+    for (int lens = 1; lens <= VOD_MAX_LENSES; ++lens) {
+        GHashTable *detectionCache = g_lens[lens].cache;
+        if (!detectionCache) continue;
+        g_hash_table_iter_init(&iter, detectionCache);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
+            // Stale-track reaper: no scene has mentioned this id within the timeout.
+            // Finalize it (active=false) so downstream consumers clear it, then evict it.
+            // A listed repeat refreshes last_listed, so a camera that still has the id
+            // does not die here and come back as a new birth.
+            if (tracker_is_stale(entry, now)) {
+                if( entry->valid && entry->active ) {
+                    note_listed_repeat(entry, now);
+                    queue_tracker(&pending_callbacks, entry, TRACKER_EXIT);
+                }
+                g_hash_table_iter_remove(&iter);
+                continue;
             }
-            g_hash_table_iter_remove(&iter);
-            continue;
+            if (entry->active && now - entry->last_published_tracker > 1500)
+                queue_tracker(&pending_callbacks, entry, TRACKER_REPEAT);
         }
-        if (entry->active && now - entry->last_published_tracker > 1500)
-            queue_tracker(&pending_callbacks, entry, TRACKER_REPEAT);
     }
-    od_queue_callbacks(NULL, pending_callbacks);
+    od_queue_callbacks(0, NULL, pending_callbacks);
     g_mutex_unlock(&detection_mutex);
     od_flush_callbacks();
 
     return TRUE;
 }
 
-int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_Callback tracker) {
-    g_mutex_lock(&detection_mutex);
+int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_Callback tracker, int lenses, void (*changed)(void)) {
+    /* Predictions are device-wide and configured in lens 1's scene. */
+    cJSON* scene = Lens_Get(1, "scene");
+    int allow_predictions = cJSON_IsFalse(cJSON_GetObjectItem(scene, "tracker_confidence"));
+    cJSON_Delete(scene);
     LOG_TRACE("%s: Entry\n",__func__);
+    g_mutex_lock(&detection_mutex);
     detectionsCallback = detections;
     trackerCallback = tracker;
-    if (!detectionCache)
-        detectionCache = g_hash_table_new_full(g_str_hash, g_str_equal, free, free_detection_cache_entry);
-	int allow_predictions = 0;
-	cJSON* settings = ACAP_Get_Config("settings");
-	cJSON* scene = settings?cJSON_GetObjectItem(settings,"scene"):0;
-	cJSON* tracker_confidence = scene?cJSON_GetObjectItem(scene,"tracker_confidence"):0;
-	if( tracker_confidence && tracker_confidence->type==cJSON_False)
-		allow_predictions = 1;
+    g_mutex_unlock(&detection_mutex);
 
-    if (VOD_Init(0, VOD_Data, NULL, allow_predictions) != 0) {
+    /* Not under detection_mutex: VOD_Data of the lenses already subscribed
+     * takes it while the next lenses subscribe, which can take long. */
+    if (VOD_Init(VOD_Data, NULL, allow_predictions, lenses, changed) != 0) {
         LOG_WARN("%s: Object detection service failed\n", __func__);
         LOG_TRACE("%s: Exit\n",__func__);
-        g_mutex_unlock(&detection_mutex);
         return 0;
     }
 
@@ -1107,9 +1121,8 @@ int ObjectDetection_Init(ObjectDetection_Callback detections, TrackerDetection_C
     LOG_TRACE("%s: Storing %d labels in status\n", __func__, cJSON_GetArraySize(labels));
     ACAP_STATUS_SetObject("detections", "labels", labels);
     cJSON_Delete(labels);
-    g_timeout_add_seconds(1, update_trackers, NULL);	
+    g_timeout_add_seconds(1, update_trackers, NULL);
     LOG_TRACE("%s: Exit\n",__func__);
-    g_mutex_unlock(&detection_mutex);
 
     return 1;
 }

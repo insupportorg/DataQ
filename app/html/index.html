@@ -132,6 +132,7 @@
 									<tr><td class="ps-3 text-muted">Serial</td><td id="deviceSerial"></td></tr>
 									<tr><td class="ps-3 text-muted">Chip</td><td id="deviceChip"></td></tr>
 									<tr><td class="ps-3 text-muted">Architecture</td><td id="deviceArch"></td></tr>
+									<tr id="deviceLensesRow" style="display:none"><td class="ps-3 text-muted">Lenses</td><td id="deviceLenses"></td></tr>
 								</tbody>
 							</table>
 						</div>
@@ -171,6 +172,12 @@ $(document).ready(function() {
 			$('#deviceSerial').text(app.device.serial || '');
 			$('#deviceChip').text(app.device.chip || '');
 			$('#deviceArch').text(app.device.platform || '');
+			// Multilens cameras: each lens has its own detections and settings
+			const lensCount = Array.isArray(app.device.lenses) ? app.device.lenses.length : 1;
+			if (lensCount > 1) {
+				$('#deviceLenses').text(lensCount);
+				$('#deviceLensesRow').show();
+			}
 
 			// Update ACAP MQTT status
 			if (app.status.mqtt.connected) {

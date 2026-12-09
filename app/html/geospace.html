@@ -11,6 +11,7 @@
   <script src="js/bootstrap.bundle.min.js"></script>
   <script src="js/media-stream-player.min.js"></script>
   <script src="js/paho-mqtt-min.js"></script>
+  <script src="js/lens.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjs/9.4.4/math.js"></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <style>
@@ -60,12 +61,15 @@
 			<div class="col-12">
 				<div class="card">
 					<div class="card-header d-flex justify-content-between align-items-center">
-						<div class="publish-control">
-							<label class="switch">
-								<input type="checkbox" id="pageToggle">
-								<span class="slider round"></span>
-							</label>
-							<span class="switch-label">Publish Geospace</span>
+						<div class="d-flex align-items-center gap-3">
+							<div class="publish-control">
+								<label class="switch">
+									<input type="checkbox" id="pageToggle">
+									<span class="slider round"></span>
+								</label>
+								<span class="switch-label">Publish Geospace</span>
+							</div>
+							<div id="lensSelect" style="display:none"></div>
 						</div>
 						<div id="connectionStatus" class="connection-status">
 							<span id="statusMessage">Connected</span>
@@ -152,7 +156,6 @@ const AppState = {
     nextMarkerId: 0,
     map: null,
     geoData: { lat: 0, lng: 0 },
-    videoAspect: '16:9',
     validationMarker: null,
     trackers: new Map()
 };
@@ -190,16 +193,10 @@ async function initializeApplication() {
         await loadAppConfig();
         await loadGeolocation();
         initializeMap();
-        initializeVideo();
-        // Initialize saved markers after video is created
-        initializeSavedMarkers();
         setupEventHandlers();
-		$('#defaultModeBtn').addClass('active');
-        updateModeHelp('default');
-		AppState.markers.forEach(marker => {
-			marker.videoMarker.style.display = 'none';
-			marker.mapMarker.remove();
-		});
+        setupResizeHandler();
+        DataQLens.init(App, { holder: document.getElementById('lensSelect'), onChange: changeLens });
+        await changeLens();
     } catch (error) {
         handleInitError(error);
     }
@@ -211,12 +208,8 @@ async function loadAppConfig() {
 
     try {
         App = await $.ajax({ url: 'app', dataType: 'json' });
-        AppState.videoAspect = App.device.aspect || '16:9';
         document.title = App.manifest.acapPackageConf.setup.friendlyName;
         $('.sidebar-heading').text(document.title);
-
-        // Store marker data for later initialization
-        AppState.savedMarkers = App.settings.markers || [];
 
 		// Initialize switch state from settings
 		const toggle = document.getElementById('pageToggle');
@@ -251,7 +244,6 @@ async function loadAppConfig() {
 				alert('Failed to update location settings');
 			}
 		});
-        initializeVideo();
 		if( App.status.mqtt.connected ) {
 			ConnectWebSocketClient();
 		} else {
@@ -260,7 +252,6 @@ async function loadAppConfig() {
 				showToast("DataQ is not connected to a broker.  Please go to MQTT Settings","warning");
 			}, 100);
 		}
-		setupResizeHandler();
     } catch (error) {
         showToast("Application config load failed", "danger");
 		updateConnectionStatus("Disconnected");
@@ -343,10 +334,8 @@ function initializeMap() {
     // Note: initializeSavedMarkers() is called after video is ready
 }
 
-function initializeSavedMarkers() {
-    if (!AppState.savedMarkers || AppState.savedMarkers.length === 0) return;
-
-    AppState.savedMarkers.forEach(markerData => {
+function initializeSavedMarkers(markers) {
+    markers.forEach(markerData => {
         const [normalizedX, normalizedY, lat, lng] = markerData;
         AppState.nextMarkerId++;
         const label = AppState.nextMarkerId;
@@ -392,14 +381,15 @@ function initializeVideo() {
 	var videoWidth = 1280;
 	var videoHeight = 720;
 
-	switch (App.device.aspect) {
+	switch (DataQLens.aspect()) {
 		case '4:3': width = 800; height = 600; videoWidth = 800; videoHeight = 600;break;
 		case '1:1': width = 800; height = 800; videoWidth = 640; videoHeight = 640;break;
 		case '16:10': width = 800; height = 500; videoWidth = 800; videoHeight = 500;break;
 		default: width = 800; height = 450; videoWidth = 1280; videoHeight = 720;break;
 	}
 
-	if( App.device.rotation === 90 || App.device.rotation === 270 ) {
+	const rotation = (App.settings.scene && App.settings.scene.rotation) || 0;
+	if( rotation === 90 || rotation === 270 ) {
 		var temp = width;
 		width = height;
 		height = temp;
@@ -414,12 +404,39 @@ function initializeVideo() {
 
     const secureConnection = location.protocol === 'https:' ? ' secure=true' : '';
     const player = '<media-stream-player hostname="' + window.location.hostname + '" ' +
-        secureConnection + ' format="RTP_H264" compression="40" audio="0" resolution="' +
+        secureConnection + DataQLens.cameraAttr() + ' format="RTP_H264" compression="40" audio="0" resolution="' +
         videoWidth + 'x' + videoHeight + '" variant="basic" autoplay></media-stream-player>';
 
     // Update only the video div instead of video-view
     const videoDiv = document.getElementById('video');
     videoDiv.innerHTML = player;
+}
+
+/* Another lens: its own video, tracker overlay and calibration markers. The
+ * map keeps every lens's objects: they share one GPS space. */
+let displayedLens = 0;
+async function changeLens() {
+    $('#video-view').css('visibility', 'hidden');
+    if (!await DataQLens.load(App)) return;
+    if (displayedLens === DataQLens.current()) {
+        $('#video-view').css('visibility', 'visible');
+        return;
+    }
+    displayedLens = DataQLens.current();
+    AppState.markers.forEach(marker => {
+        marker.videoMarker.remove();
+        AppState.map.removeLayer(marker.mapMarker);
+    });
+    AppState.markers.clear();
+    AppState.nextMarkerId = 0;
+    detections = {};
+    const ctx = document.getElementById('detection-canvas').getContext('2d');
+    ctx.clearRect(0, 0, 1000, 1000);
+
+    initializeVideo();
+    $('#video-view').css('visibility', 'visible');
+    initializeSavedMarkers(App.settings.markers || []);
+    setMode(AppState.currentMode);   /* shows the markers when calibrating */
 }
 
 // Marker Management
@@ -552,9 +569,8 @@ function saveMarkers() {
     // Disable save button during operation
     $('#saveBtn').prop('disabled', true).text('Saving...');
 
-    // First save markers as before
+    const lens = DataQLens.current();
     const markerArray = [];
-    const points = [];
 
     AppState.markers.forEach(marker => {
         const latlng = marker.mapMarker.getLatLng();
@@ -564,62 +580,19 @@ function saveMarkers() {
             latlng.lat,
             latlng.lng
         ]);
-
-        // Create points array for homography
-        points.push({
-            video: {
-                x: marker.normalizedX,
-                y: marker.normalizedY
-            },
-            map: {
-                lat: latlng.lat,
-                lng: latlng.lng
-            }
-        });
     });
 
-    // First save markers
-    const markersPayload = {
-        "markers": markerArray
-    };
-
-    $.ajax({
-        type: "POST",
-        url: 'settings',
-		contentType: 'application/json',
-		data: JSON.stringify(markersPayload),
-        success: function(response) {
-            // After markers are saved, calculate and save homography
-            try {
-                const matrix = calculateHomography(points);
-                const matrixPayload = {
-                    "matrix": matrix
-                };
-
-                $.ajax({
-                    type: "POST",
-                    url: 'settings',
-					contentType: 'application/json',
-					data: JSON.stringify(matrixPayload),
-                    success: function(response) {
-                        showToast("Calibration complete", 'success');
-                        resetSaveButton();
-                    },
-                    error: function(xhr, status, error) {
-                        showToast("Calibration failed", 'danger');
-                        resetSaveButton();
-                    }
-                });
-            } catch (error) {
-                showToast(error.message, 'danger');
-                resetSaveButton();
-            }
-        },
-        error: function(xhr, status, error) {
-            showToast("Failed to save markers", 'danger');
-            resetSaveButton();
-        }
-    });
+    try {
+        const points = markerArray.map(([x, y, lat, lng]) => ({ video: {x, y}, map: {lat, lng} }));
+        const matrix = calculateHomography(points);
+        DataQLens.save({ markers: markerArray, matrix: matrix })
+            .done(() => showToast('Lens ' + lens + ' calibration saved', 'success'))
+            .fail(() => showToast('Failed to save lens ' + lens + ' calibration', 'danger'))
+            .always(resetSaveButton);
+    } catch (error) {
+        showToast(error.message, 'danger');
+        resetSaveButton();
+    }
 }
 
 function resetSaveButton() {
@@ -878,8 +851,8 @@ function setupValidationHandlers() {
         // Get normalized coordinates
         const normalized = viewToNormalizedCoords(x, y, this);
 
-        // Send coordinates for validation
-        var url = 'geospace?x=' + normalized.x + '&y=' + normalized.y;
+        // Send coordinates for validation, transformed with the lens's matrix
+        var url = DataQLens.withLens('geospace?x=' + normalized.x + '&y=' + normalized.y);
         $.ajax({
             type: "GET",
             dataType: 'json',
@@ -904,57 +877,20 @@ function setupValidationHandlers() {
 }
 
 // Helper Functions
-function getVideoAspectRatio() {
-    const videoElement = document.getElementById('video');
-
-    // If video metadata is loaded, use actual video dimensions
-    if (videoElement.videoWidth && videoElement.videoHeight) {
-        return videoElement.videoWidth / videoElement.videoHeight;
-    }
-
-    // Fallback to configured aspect ratio from AppState
-    if (AppState.videoAspect) {
-        const [width, height] = AppState.videoAspect.split(':').map(Number);
-        return width / height;
-    }
-
-    // Default to 16:9 if no other information is available
-    return 16/9;
-}
-
+// Both directions use the displayed rectangle, which already includes scene rotation.
 function viewToNormalizedCoords(viewX, viewY, videoElement) {
     const rect = videoElement.getBoundingClientRect();
-    const videoAspect = getVideoAspectRatio();
-    const containerAspect = rect.width / rect.height;
-
-    let effectiveWidth = rect.width;
-    let effectiveHeight = rect.height;
-
-    if (containerAspect > videoAspect) {
-        effectiveWidth = effectiveHeight * videoAspect;
-    } else {
-        effectiveHeight = effectiveWidth / videoAspect;
-    }
-
     return {
-        x: Math.round((viewX / effectiveWidth) * 1000),
-        y: Math.round((viewY / effectiveHeight) * 1000)
+        x: Math.round(1000 * viewX / rect.width),
+        y: Math.round(1000 * viewY / rect.height)
     };
 }
 
 function normalizedToViewCoords(normalizedX, normalizedY, videoElement) {
-    // Get the actual video element, not the container
-    const video = document.getElementById('video');
-    const rect = video.getBoundingClientRect();
-
-    // Calculate scaling factors for both dimensions
-    const scaleX = rect.width / 1000;
-    const scaleY = rect.height / 1000;
-
-    // Apply scaling uniformly
+    const rect = videoElement.getBoundingClientRect();
     return {
-        x: normalizedX * scaleX,
-        y: normalizedY * scaleY
+        x: normalizedX * rect.width / 1000,
+        y: normalizedY * rect.height / 1000
     };
 }
 
@@ -1200,7 +1136,8 @@ function onMessageArrived(message) {
 		}
 	}
 
-	if( topic === "tracker") {
+	/* The video overlay shows the selected lens only; the map shows every lens */
+	if( topic === "tracker" && displayedLens === DataQLens.current() && DataQLens.matches(detection)) {
 		if (detection.active )
 			detections[detection.id] = detection;
 		else

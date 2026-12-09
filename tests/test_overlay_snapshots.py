@@ -1,5 +1,5 @@
 """Tracker and path data for the web UI's HTTP polling fallback. python tests/test_overlay_snapshots.py"""
-from native_harness import APP, function, run
+from native_harness import APP, LENS_PAYLOAD, function, run
 
 source = (APP / "main.c").read_text(encoding="utf-8-sig")
 
@@ -21,7 +21,7 @@ publish_path = function(source, "void Publish_Path(")
 if publish_path.find("Recent_Paths_Add(path);") < publish_path.find("MQTT_Publish_JSON("):
     raise SystemExit("Publish_Path must keep the path it publishes")
 endpoint = function(source, "static void HTTP_ObjectDetections(")
-for call in ("Trackers_Snapshot_Print()", "Recent_Paths_Print(since, boot)"):
+for call in ("Trackers_Snapshot_Print(lens)", "Recent_Paths_Print(lens, since, boot)"):
     if call not in endpoint:
         raise SystemExit("HTTP_ObjectDetections must serve " + call)
 
@@ -44,24 +44,28 @@ static gint64 clock_us = 1000 * G_USEC_PER_SEC;
 static gint64 g_get_monotonic_time(void) { return clock_us; }
 static gint64 wall_us = 1700000000LL * G_USEC_PER_SEC;
 static gint64 g_get_real_time(void) { return wall_us; }
-''' + trackers + paths + r'''
+#define LENS_MAX 8
+''' + LENS_PAYLOAD + trackers + paths + r'''
 
 static int allocations = 0;
 static void* counting_malloc(size_t size) { allocations++; return malloc(size); }
 static void counting_free(void *p) { if (p) allocations--; free(p); }
 
-static void keep(const char *id, int active, int x) {
+/* lens 0: a message without "lens". Payloads number lenses from 0: lens N is "lens": N-1 */
+static void keep_lens(const char *id, int active, int x, int lens) {
     cJSON *t = cJSON_CreateObject();
     if (id) cJSON_AddStringToObject(t, "id", id);
     cJSON_AddBoolToObject(t, "active", active);
     cJSON_AddNumberToObject(t, "x", x);
+    if (lens) cJSON_AddNumberToObject(t, "lens", lens - 1);
     Trackers_Snapshot_Keep(t);
 }
+static void keep(const char *id, int active, int x) { keep_lens(id, active, x, 0); }
 
 /* The polled list as "id:x id:x ..." */
 static char listed[4096];
-static const char* poll_trackers(void) {
-    char *json = Trackers_Snapshot_Print();
+static const char* poll_trackers_lens(int lens) {
+    char *json = Trackers_Snapshot_Print(lens);
     CHECK(json);
     cJSON *body = cJSON_Parse(json);
     cJSON_free(json);
@@ -78,19 +82,32 @@ static const char* poll_trackers(void) {
     cJSON_Delete(body);
     return listed;
 }
+static const char* poll_trackers(void) { return poll_trackers_lens(1); }
 
-static void publish(int n) {
+/* lens 0: a path without "lens"; lens N has "lens": N-1 */
+static void publish_lens(int n, int lens) {
     cJSON *p = cJSON_CreateObject();
     cJSON_AddNumberToObject(p, "n", n);
+    if (lens) cJSON_AddNumberToObject(p, "lens", lens - 1);
     Recent_Paths_Add(p);
     cJSON_Delete(p);
+}
+static void publish(int n) { publish_lens(n, 0); }
+static void clear_paths(void) {
+    for (int lens = 0; lens <= LENS_MAX; lens++) {
+        for (int i = 0; i < RECENT_PATHS_MAX; i++) {
+            cJSON_free(recent_paths[lens][i]);
+            recent_paths[lens][i] = NULL;
+        }
+        recent_paths_seq[lens] = 0;
+    }
 }
 
 /* The poll response as "seq all|delta n n ..."; boot is the one it was sent */
 static char paths_seen[512];
 static gint64 boot = 0;
-static const char* poll_paths(gint64 since) {
-    char *json = Recent_Paths_Print(since, boot);
+static const char* poll_paths_lens(int lens, gint64 since) {
+    char *json = Recent_Paths_Print(lens, since, boot);
     CHECK(json);
     cJSON *body = cJSON_Parse(json);
     free(json);
@@ -107,6 +124,7 @@ static const char* poll_paths(gint64 since) {
     cJSON_Delete(body);
     return paths_seen;
 }
+static const char* poll_paths(gint64 since) { return poll_paths_lens(1, since); }
 
 int main(void) {
     cJSON_Hooks hooks = { counting_malloc, counting_free };
@@ -125,6 +143,17 @@ int main(void) {
     keep("c", 0, 4);              /* an exit for an id never kept */
     keep(NULL, 1, 5);             /* no id */
     keep("a", 0, 6);              /* a leaves */
+    CHECK(strcmp(poll_trackers(), "b:2") == 0);
+
+    /* Each lens polls its own objects; a message without "lens" is lens 1 */
+    keep_lens("c2", 1, 9, 2);
+    keep_lens("d1", 1, 10, 1);
+    CHECK(strcmp(poll_trackers(), "b:2 d1:10") == 0);
+    CHECK(strcmp(poll_trackers_lens(2), "c2:9") == 0);
+    CHECK(strcmp(poll_trackers_lens(3), "") == 0);
+    keep_lens("c2", 0, 9, 2);
+    keep_lens("d1", 0, 10, 1);
+    CHECK(strcmp(poll_trackers_lens(2), "") == 0);
     CHECK(strcmp(poll_trackers(), "b:2") == 0);
 
     /* The set grows past its first allocation */
@@ -171,14 +200,22 @@ int main(void) {
     CHECK(strcmp(poll_paths(12), "15 delta 13 14 15") == 0);
     CHECK(strcmp(poll_paths(15), "15 delta") == 0);
 
+    /* Each lens keeps its own paths and seqs; a path without "lens" is lens 1 */
+    publish_lens(201, 2);
+    publish_lens(202, 2);
+    CHECK(strcmp(poll_paths(15), "15 delta") == 0);
+    CHECK(strcmp(poll_paths_lens(2, -1), "2 all 201 202") == 0);
+    CHECK(strcmp(poll_paths_lens(2, 1), "2 delta 202") == 0);
+    publish_lens(16, 1);
+    CHECK(strcmp(poll_paths(15), "16 delta 16") == 0);
+    CHECK(strcmp(poll_paths_lens(2, 2), "2 delta") == 0);
+    publish_lens(900, 9);                                    /* not a lens: not kept */
+    CHECK(Recent_Paths_Print(9, -1, boot) == NULL);
+
     /* The app restarts and publishes past the seq the page had: a poll with
      * the old boot gets every kept path, not the ones after its seq */
-    for (int i = 0; i < RECENT_PATHS_MAX; i++) {
-        cJSON_free(recent_paths[i]);
-        recent_paths[i] = NULL;
-    }
+    clear_paths();
     CHECK(allocations == 0);
-    recent_paths_seq = 0;
     recent_paths_boot = 0;
     wall_us += 60 * G_USEC_PER_SEC;
     gint64 old_boot = boot;
@@ -189,11 +226,10 @@ int main(void) {
     boot = 0;                                                /* a poll without boot */
     CHECK(strcmp(poll_paths(7), "7 all 101 102 103 104 105 106 107") == 0);
 
-    for (int i = 0; i < RECENT_PATHS_MAX; i++)
-        cJSON_free(recent_paths[i]);
+    clear_paths();
     CHECK(allocations == 0);
 
-    puts("PASS: trackers keep each id's latest message while polled; paths poll by seq and boot.");
+    puts("PASS: trackers keep each id's latest message while polled; paths poll by seq and boot; each lens polls its own.");
     return 0;
 }
 ''', sources=("cJSON.c",))

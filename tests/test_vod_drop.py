@@ -9,6 +9,7 @@ limits = "\n".join(re.search(rf"^static [^;\n]*\b{name}\b[^;\n]*;", source, re.M
     "MAX_MISSING_FRAMES",
 ))
 functions = "\n".join(function(source, signature) for signature in (
+    "static void format_out_id(",
     "static void free_tracked_object(",
     "static void clear_object_map(",
     "static object_map_entry_t *find_entry(",
@@ -33,13 +34,13 @@ run(r'''
 #define strdup _strdup
 #endif
 typedef struct sdk_class video_object_detection_subscriber_class_t;
+typedef struct sdk_subscriber video_object_detection_subscriber_t;
 static int vod_mutex;
+static bool vod_stopping;
 static int vod_predictions;
-static double last_detection_time;
-static int consecutive_timeouts;
-static void pthread_mutex_lock(int* mutex) {}
-static void pthread_mutex_unlock(int* mutex) {}
-static double g_get_real_time(void) { return 100000000; }
+static void g_mutex_lock(int* mutex) {}
+static void g_mutex_unlock(int* mutex) {}
+static double g_get_monotonic_time(void) { return 100000000; }
 static const char* get_class_name(int id) { return "Human"; }
 static const char* get_attr_type_name(uint32_t id) { return "Color"; }
 static const char* get_attr_class_name(uint32_t type, uint32_t id) { return "Blue"; }
@@ -48,21 +49,31 @@ VOD__Scene* vod__scene__unpack(ProtobufCAllocator* allocator, size_t size, const
     return &input_scene;
 }
 void vod__scene__free_unpacked(VOD__Scene* scene, ProtobufCAllocator* allocator) {}
-''' + limits + "\n" + types + "\nstatic vod_internal_ctx_t g_ctx = {0};\n" + functions + r'''
+''' + limits + "\n" + types + r'''
+static vod_internal_ctx_t g_ctx = {0};
+static vod_channel_t g_ch[VOD_MAX_LENSES];
+static int g_lens_count;
+''' + functions + r'''
 static vod_object_t observed[4];
 static size_t observed_count;
-static void receive(const vod_object_t* objects, size_t count, void* data) {
+static int observed_lens;
+static void receive(int lens, const vod_object_t* objects, size_t count, void* data) {
     CHECK(count <= 4);
     observed_count = count;
-    memcpy(observed, objects, count * sizeof(*objects));
+    observed_lens = lens;
+    if (count) memcpy(observed, objects, count * sizeof(*objects));
 }
-static void frame(VOD__Detection** detections, size_t count, VOD__Event** events, size_t event_count) {
+static void frame_on(int lens, VOD__Detection** detections, size_t count, VOD__Event** events, size_t event_count) {
     input_scene.n_detections = count;
     input_scene.detections = detections;
     input_scene.n_events = event_count;
     input_scene.events = events;
     observed_count = 0;
-    detection_callback(NULL, 0, NULL);
+    observed_lens = 0;
+    detection_callback(NULL, 0, &g_ch[lens - 1]);
+}
+static void frame(VOD__Detection** detections, size_t count, VOD__Event** events, size_t event_count) {
+    frame_on(1, detections, count, events, event_count);
 }
 // updated: an accepted detection refreshed the object in this scene
 static void expect(const char* id, bool active, bool updated) {
@@ -81,12 +92,18 @@ static void expect(const char* id, bool active, bool updated) {
 static void empty_frames(int count) {
     for (int i = 0; i < count; ++i) frame(NULL, 0, NULL, 0);
 }
-static void reset(void) {
-    clear_object_map();
+static void reset_lenses(int lenses) {
+    for (int i = 0; i < VOD_MAX_LENSES; ++i) clear_object_map(&g_ch[i]);
+    memset(g_ch, 0, sizeof(g_ch));
+    for (int i = 0; i < lenses; ++i) g_ch[i].lens = i + 1;
+    g_lens_count = lenses;
     memset(&g_ctx, 0, sizeof(g_ctx));
     g_ctx.cb = receive;
     g_ctx.num_classes = 1;
     vod_predictions = 0;
+}
+static void reset(void) {
+    reset_lenses(1);
 }
 int main(void) {
     VOD__Detection first = {0}, second = {0};
@@ -110,7 +127,7 @@ int main(void) {
     empty_frames(1);
     CHECK(observed_count == 1);
     expect("1", false, false);
-    CHECK(g_ctx.object_map == NULL);
+    CHECK(g_ch[0].object_map == NULL);
     empty_frames(100);
     CHECK(observed_count == 0);
 
@@ -139,11 +156,11 @@ int main(void) {
     VOD__Event* events[] = {&deletion};
     frame(NULL, 0, events, 1);
     expect("1", false, false);
-    CHECK(g_ctx.object_map == NULL);
+    CHECK(g_ch[0].object_map == NULL);
 
     // A delete for an id no longer cached (e.g. already expired) creates nothing.
     frame(NULL, 0, events, 1);
-    CHECK(observed_count == 0 && g_ctx.object_map == NULL);
+    CHECK(observed_count == 0 && g_ch[0].object_map == NULL);
 
     // A connect ends the merged sources at once; the target continues.
     reset();
@@ -173,7 +190,7 @@ int main(void) {
     deletion.object_id = 2;
     frame(detections + 1, 1, events, 1);
     expect("2", false, false);
-    CHECK(g_ctx.object_map == NULL);
+    CHECK(g_ch[0].object_map == NULL);
     deletion.object_id = 1;
 
     // A connect into an uncached target continues the source as the target,
@@ -196,7 +213,7 @@ int main(void) {
     frame(NULL, 0, events, 1);
     CHECK(observed_count == 1);
     expect("2", false, false);
-    CHECK(g_ctx.object_map == NULL);
+    CHECK(g_ch[0].object_map == NULL);
 
     // One object's detections must not keep another missing object alive.
     reset();
@@ -229,13 +246,13 @@ int main(void) {
     expect("1", true, false);
     empty_frames(1);
     expect("1", false, false);
-    CHECK(g_ctx.object_map == NULL);
+    CHECK(g_ch[0].object_map == NULL);
 
     // A rejected detection does not create a track.
     reset();
     first.detection_status = VOD__DETECTION__DETECTION_STATUS__TRACKED_UNCONFIDENT;
     frame(detections, 1, NULL, 0);
-    CHECK(observed_count == 0 && g_ctx.object_map == NULL);
+    CHECK(observed_count == 0 && g_ch[0].object_map == NULL);
     first.detection_status = VOD__DETECTION__DETECTION_STATUS__TRACKED_CONFIDENT;
 
     // Untracked detections carry no track id: they neither keep a track alive
@@ -252,7 +269,7 @@ int main(void) {
     reset();
     vod_predictions = 1;
     frame(detections, 1, NULL, 0);
-    CHECK(observed_count == 0 && g_ctx.object_map == NULL);
+    CHECK(observed_count == 0 && g_ch[0].object_map == NULL);
     first.detection_status = VOD__DETECTION__DETECTION_STATUS__TRACKED_CONFIDENT;
 
     // Predictions remain eligible when that option is enabled.
@@ -284,10 +301,44 @@ int main(void) {
     }
     CHECK(others == 1);
 
-    clear_object_map();
+    // Several lenses: each keeps its own tracks. The same VOD id on two lenses gives two
+    // consumer ids (track * 10 + the lens as payloads number it, lens - 1), and one lens's
+    // scenes never age or end the other's.
+    reset_lenses(2);
+    first.id = 57;
+    frame_on(1, detections, 1, NULL, 0);
+    CHECK(observed_lens == 1);
+    expect("570", true, true);
+    frame_on(2, detections, 1, NULL, 0);
+    CHECK(observed_lens == 2);
+    expect("571", true, true);
+    for (int i = 0; i < 10; ++i) frame_on(2, NULL, 0, NULL, 0);
+    CHECK(observed_lens == 2 && observed_count == 0);
+    CHECK(g_ch[1].object_map == NULL && g_ch[0].object_map != NULL);
+    frame_on(1, detections, 1, NULL, 0);
+    expect("570", true, true);
+    frame_on(2, detections, 1, NULL, 0);
+    deletion.object_id = 57;
+    frame_on(2, NULL, 0, events, 1);
+    expect("571", false, false);
+    frame_on(1, detections, 1, NULL, 0);
+    expect("570", true, true);
+    deletion.object_id = 1;
+
+    // A single lens keeps the raw VOD id.
+    reset();
+    frame(detections, 1, NULL, 0);
+    CHECK(observed_lens == 1);
+    expect("57", true, true);
+    first.id = 1;
+
+    vod_stopping = true;
+    frame(detections, 1, NULL, 0);
+    CHECK(observed_lens == 0 && observed_count == 0);
+    reset_lenses(0);
     puts("PASS: missing-frame expiry, recovery, stationary detections, deletes, connects, same-scene ends, "
          "connects into uncached targets, per-object expiry, rejected repeats, untracked and prediction filtering, "
-         "connect overlap and retired-id reuse.");
+         "connect overlap, retired-id reuse, per-lens tracks and lens-encoded ids.");
     return 0;
 }
 ''')

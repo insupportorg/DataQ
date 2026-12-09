@@ -7,6 +7,7 @@
 #include <glib-unix.h>
 #include <math.h>
 #include "Stitch.h"
+#include "Lens.h"
 #include "cJSON.h"
 
 #define LOG(fmt, args...)      { syslog(LOG_INFO, fmt, ## args); printf(fmt, ## args); }
@@ -22,17 +23,32 @@ typedef struct _StitchHeldPath {
     cJSON* path;
     GTimer* expiry_timer;
     bool is_birth_in;   // true = born inside stitch area (re-emergence); false = died inside (pre-occlusion)
+    int lens;           // Paths are only stitched to paths of the same lens
 } StitchHeldPath;
 
-static gint stitch_active = 0;
-static gint stitch_duration = 5;
-static gint stitch_x1 = 250, stitch_x2 = 750, stitch_y1 = 250, stitch_y2 = 750;
-static double stitch_angle_threshold = 40.0;
-static gint stitch_allow_class_switch = 0;
+// Each lens has its own view, so its own stitch area and settings
+typedef struct {
+    gint active;
+    gint duration;
+    gint x1, x2, y1, y2;
+    double angle_threshold;
+    gint allow_class_switch;
+} stitch_config_t;
+
+#define STITCH_DEFAULTS { 0, 5, 250, 750, 250, 750, 40.0, 0 }
+static stitch_config_t stitch_cfg[LENS_MAX + 1] = {   // Indexed by lens; slot 0 unused. One per slot
+    STITCH_DEFAULTS, STITCH_DEFAULTS, STITCH_DEFAULTS, STITCH_DEFAULTS, STITCH_DEFAULTS,
+    STITCH_DEFAULTS, STITCH_DEFAULTS, STITCH_DEFAULTS, STITCH_DEFAULTS
+};
 static stitch_callback stitch_publish = NULL;
 
 static GMutex stitch_mutex;
 static GList* held_paths = NULL;
+
+static int path_lens(cJSON* path) {
+    int n = Lens_Of_Payload(path);
+    return (n >= 1 && n <= LENS_MAX) ? n : 1;
+}
 
 static double vec_angle(int x1, int y1, int x2, int y2) {
     double dx = x2-x1, dy = y2-y1;
@@ -119,7 +135,7 @@ static void get_vecs_for_angle(cJSON* path, int first, double* ang_out) {
     *ang_out = atan2(sin_sum / count, cos_sum / count);
 }
 
-static cJSON* merge_paths(cJSON* a, cJSON* b) {
+static cJSON* merge_paths(cJSON* a, cJSON* b, int allow_class_switch) {
     if(!a || !b) return NULL;
 
     // Create new path object (deep copy of a for basis)
@@ -169,7 +185,7 @@ static cJSON* merge_paths(cJSON* a, cJSON* b) {
     int classConf = classConfA;
     if(class_match(a, b)) {
         if(classConfB > classConf) classConf = classConfB;
-    } else if(stitch_allow_class_switch && classConfB > classConfA) {
+    } else if(allow_class_switch && classConfB > classConfA) {
         cJSON* classB = cJSON_GetObjectItem(b,"class");
         if(classB && classB->valuestring) {
             cJSON_ReplaceItemInObjectCaseSensitive(merged,"class", cJSON_CreateString(classB->valuestring));
@@ -283,7 +299,9 @@ static cJSON* merge_paths(cJSON* a, cJSON* b) {
  */
 void Stitch_Path(cJSON* path) {
     if(!path) return;
-    if(!stitch_active) { stitch_publish(path); return; }
+    int lens = path_lens(path);
+    const stitch_config_t* cfg = &stitch_cfg[lens];
+    if(!cfg->active) { stitch_publish(path); return; }
 
     cJSON* arr = cJSON_GetObjectItem(path, "path");
     if(!arr) { stitch_publish(path); return; }
@@ -301,8 +319,8 @@ void Stitch_Path(cJSON* path) {
     int sx = sx_obj->valueint, sy = sy_obj->valueint;
     int ex = ex_obj->valueint, ey = ey_obj->valueint;
 
-    bool birth_in = (sx >= stitch_x1 && sx <= stitch_x2 && sy >= stitch_y1 && sy <= stitch_y2);
-    bool death_in = (ex >= stitch_x1 && ex <= stitch_x2 && ey >= stitch_y1 && ey <= stitch_y2);
+    bool birth_in = (sx >= cfg->x1 && sx <= cfg->x2 && sy >= cfg->y1 && sy <= cfg->y2);
+    bool death_in = (ex >= cfg->x1 && ex <= cfg->x2 && ey >= cfg->y1 && ey <= cfg->y2);
 
     /* Path touches neither side of stitch area → pass through unchanged */
     if(!birth_in && !death_in) {
@@ -330,6 +348,7 @@ void Stitch_Path(cJSON* path) {
     for(GList* node = held_paths; node != NULL; node = node->next) {
         StitchHeldPath* hp = node->data;
         if(!hp || !hp->path) { LOG_WARN("STICH: NULL entry in held_paths\n"); continue; }
+        if(hp->lens != lens) continue;   /* another lens: another coordinate space */
         cJSON* candidate = hp->path;
 
         cJSON* cand_arr = cJSON_GetObjectItem(candidate, "path");
@@ -365,20 +384,20 @@ void Stitch_Path(cJSON* path) {
         }
 
         /* Time must be non-negative and within the matching window */
-        if(time_diff < 0.0 || time_diff > (double)stitch_duration) continue;
+        if(time_diff < 0.0 || time_diff > (double)cfg->duration) continue;
 
         /* Class constraint */
-        if(!stitch_allow_class_switch && !class_match(path, candidate)) continue;
+        if(!cfg->allow_class_switch && !class_match(path, candidate)) continue;
 
         /* Angle between the exit direction of the older path and the entry
          * direction of the newer path — using circular mean of up to 5 vectors */
         double ang_diff = 0.0;
-        if(stitch_angle_threshold > 0.0) {
+        if(cfg->angle_threshold > 0.0) {
             double ang_old = 0.0, ang_new = 0.0;
             get_vecs_for_angle(old_path, 0, &ang_old); /* last direction  */
             get_vecs_for_angle(new_path, 1, &ang_new); /* first direction */
             ang_diff = angle_between(ang_old, ang_new);
-            if(ang_diff > stitch_angle_threshold) continue;
+            if(ang_diff > cfg->angle_threshold) continue;
         }
 
         /* Score: lower is better — weight time gap more than angle */
@@ -404,7 +423,7 @@ void Stitch_Path(cJSON* path) {
             old_path = path;      new_path = candidate;
         }
 
-        cJSON* merged = merge_paths(old_path, new_path);
+        cJSON* merged = merge_paths(old_path, new_path, cfg->allow_class_switch);
         if(!merged) {
             LOG_WARN("STICH: merge_paths failed\n");
             g_mutex_unlock(&stitch_mutex);
@@ -447,16 +466,17 @@ void Stitch_Path(cJSON* path) {
             return;
         }
         int mex = mex_obj->valueint, mey = mey_obj->valueint;
-        bool merged_death_in = (mex >= stitch_x1 && mex <= stitch_x2 &&
-                                 mey >= stitch_y1 && mey <= stitch_y2);
+        bool merged_death_in = (mex >= cfg->x1 && mex <= cfg->x2 &&
+                                 mey >= cfg->y1 && mey <= cfg->y2);
         if(merged_death_in) {
             /* Still ends inside → hold as a (death_in) segment for further stitching */
-            int hold_timeout = stitch_duration * STITCH_HOLD_TIMEOUT_MULTIPLIER;
+            int hold_timeout = cfg->duration * STITCH_HOLD_TIMEOUT_MULTIPLIER;
             if(hold_timeout < 60) hold_timeout = 60;
             StitchHeldPath* hp_new = malloc(sizeof(StitchHeldPath));
             hp_new->path        = merged;
             hp_new->expiry_timer = g_timer_new();
             hp_new->is_birth_in = false;
+            hp_new->lens        = lens;
             held_paths = g_list_append(held_paths, hp_new);
             g_timeout_add_seconds(hold_timeout, publish_timeout_cb, hp_new);
         } else {
@@ -476,61 +496,93 @@ void Stitch_Path(cJSON* path) {
      * stitch area are held, with a long hold timeout so they survive the
      * full scene crossing.
      * ------------------------------------------------------------------ */
-    int hold_timeout = stitch_duration * STITCH_HOLD_TIMEOUT_MULTIPLIER;
+    int hold_timeout = cfg->duration * STITCH_HOLD_TIMEOUT_MULTIPLIER;
     if(hold_timeout < 60) hold_timeout = 60;
 
     StitchHeldPath* hp = malloc(sizeof(StitchHeldPath));
     hp->path         = path;
     hp->expiry_timer = g_timer_new();
     hp->is_birth_in  = birth_in && !death_in; /* true only when purely birth_in */
+    hp->lens         = lens;
     held_paths = g_list_append(held_paths, hp);
     g_timeout_add_seconds(hold_timeout, publish_timeout_cb, hp);
     g_mutex_unlock(&stitch_mutex);
 }
 
-int  Stitch_Settings(cJSON* settings) {
-    if(!settings) return 0;
+typedef struct {
+    int lens;
+    stitch_config_t cfg;
+} stitch_update_t;
+
+/* Runs on the main loop, like Stitch_Path and publish_timeout_cb. So a held path's
+ * timeout is never dispatching while its path is published and freed here, held
+ * paths are published from one thread only, and Stitch_Path reads a lens's config
+ * on the thread that changes it. */
+static gboolean stitch_apply_settings(gpointer data) {
+    stitch_update_t* update = (stitch_update_t*)data;
+    int lens = update->lens;
 
     g_mutex_lock(&stitch_mutex);
 
-    // Clear all held paths when settings change to avoid inconsistent state
+    // Clear the lens's held paths when its settings change to avoid inconsistent state
     GList* node = held_paths;
     while (node) {
         StitchHeldPath* hp = node->data;
         GList* next = node->next;
+        if (hp->lens != lens) {
+            node = next;
+            continue;
+        }
 
         // Publish the held path immediately
         if (hp->path && stitch_publish) {
             stitch_publish(hp->path);
+        } else {
+            cJSON_Delete(hp->path);
         }
 
         // Clean up
         g_source_remove_by_user_data(hp);
         g_timer_destroy(hp->expiry_timer);
         free(hp);
+        held_paths = g_list_delete_link(held_paths, node);
 
         node = next;
     }
-    g_list_free(held_paths);
-    held_paths = NULL;
 
-    // Update settings
-    stitch_active = cJSON_GetObjectItem(settings,"active")?cJSON_GetObjectItem(settings,"active")->type==cJSON_True?1:0:0;
-    stitch_duration = cJSON_GetObjectItem(settings,"duration")?cJSON_GetObjectItem(settings,"duration")->valueint:5;
-    stitch_x1 = cJSON_GetObjectItem(settings,"x1")?cJSON_GetObjectItem(settings,"x1")->valueint:250;
-    stitch_x2 = cJSON_GetObjectItem(settings,"x2")?cJSON_GetObjectItem(settings,"x2")->valueint:750;
-    stitch_y1 = cJSON_GetObjectItem(settings,"y1")?cJSON_GetObjectItem(settings,"y1")->valueint:250;
-    stitch_y2 = cJSON_GetObjectItem(settings,"y2")?cJSON_GetObjectItem(settings,"y2")->valueint:750;
-    stitch_angle_threshold = cJSON_GetObjectItem(settings,"angle_threshold")?
-        cJSON_GetObjectItem(settings,"angle_threshold")->valuedouble:40.0;
-    stitch_allow_class_switch = cJSON_GetObjectItem(settings,"allow_class_switch")?
-        cJSON_GetObjectItem(settings,"allow_class_switch")->type==cJSON_True?1:0:0;
+    stitch_config_t* cfg = &stitch_cfg[lens];
+    *cfg = update->cfg;
 
     g_mutex_unlock(&stitch_mutex);
 
-    LOG("Stitch settings updated: active=%d, area=[%d,%d,%d,%d], duration=%d, angle=%0.1f, allow_class_switch=%d\n",
-        stitch_active, stitch_x1, stitch_y1, stitch_x2, stitch_y2, stitch_duration, stitch_angle_threshold, stitch_allow_class_switch);
+    LOG("Stitch settings updated for lens %d: active=%d, area=[%d,%d,%d,%d], duration=%d, angle=%0.1f, allow_class_switch=%d\n",
+        lens, cfg->active, cfg->x1, cfg->y1, cfg->x2, cfg->y2, cfg->duration, cfg->angle_threshold, cfg->allow_class_switch);
 
+    free(update);
+    return G_SOURCE_REMOVE;
+}
+
+/* Callable from any thread: settings change on the FastCGI thread. The new
+ * settings take effect on the main loop, at once when called from the main thread. */
+int  Stitch_Settings(int lens, cJSON* settings) {
+    if(!settings || lens < 1 || lens > LENS_MAX) return 0;
+
+    stitch_update_t* update = malloc(sizeof(stitch_update_t));
+    if (!update) return 0;
+    update->lens = lens;
+    stitch_config_t* cfg = &update->cfg;
+    cfg->active = cJSON_GetObjectItem(settings,"active")?cJSON_GetObjectItem(settings,"active")->type==cJSON_True?1:0:0;
+    cfg->duration = cJSON_GetObjectItem(settings,"duration")?cJSON_GetObjectItem(settings,"duration")->valueint:5;
+    cfg->x1 = cJSON_GetObjectItem(settings,"x1")?cJSON_GetObjectItem(settings,"x1")->valueint:250;
+    cfg->x2 = cJSON_GetObjectItem(settings,"x2")?cJSON_GetObjectItem(settings,"x2")->valueint:750;
+    cfg->y1 = cJSON_GetObjectItem(settings,"y1")?cJSON_GetObjectItem(settings,"y1")->valueint:250;
+    cfg->y2 = cJSON_GetObjectItem(settings,"y2")?cJSON_GetObjectItem(settings,"y2")->valueint:750;
+    cfg->angle_threshold = cJSON_GetObjectItem(settings,"angle_threshold")?
+        cJSON_GetObjectItem(settings,"angle_threshold")->valuedouble:40.0;
+    cfg->allow_class_switch = cJSON_GetObjectItem(settings,"allow_class_switch")?
+        cJSON_GetObjectItem(settings,"allow_class_switch")->type==cJSON_True?1:0:0;
+
+    g_main_context_invoke(NULL, stitch_apply_settings, update);
     return 1;
 }
 

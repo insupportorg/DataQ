@@ -10,6 +10,7 @@
     <script src="js/bootstrap.bundle.min.js"></script>
     <script src="js/media-stream-player.min.js"></script>
     <script src="js/paho-mqtt-min.js"></script>
+    <script src="js/lens.js"></script>
     <style>
         #area-canvas { cursor: default; }
         #area-canvas.draw-mode { cursor: crosshair; }
@@ -47,18 +48,21 @@
             <div class="col-12">
                 <div class="card">
                     <div class="card-header d-flex justify-content-between align-items-center">
-                        <div class="publish-control">
-                            <label class="switch">
-                                <input type="checkbox" id="pageToggle">
-                                <span class="slider round"></span>
-                            </label>
-                            <span class="switch-label">Publish Occupancy</span>
+                        <div class="d-flex align-items-center gap-3">
+                            <div class="publish-control">
+                                <label class="switch">
+                                    <input type="checkbox" id="pageToggle">
+                                    <span class="slider round"></span>
+                                </label>
+                                <span class="switch-label">Publish Occupancy</span>
+                            </div>
+                            <div id="lensSelect" style="display:none"></div>
                         </div>
                         <div id="connectionStatus" class="connection-status">
                             <span id="statusMessage">Connected</span>
                         </div>
                     </div>
-                    <div id="locationContent" class="location-content">
+                    <div id="locationContent" class="location-content" inert>
                         <div class="card-body p-2">
                             <div class="row g-2 flex-nowrap align-items-start">
 
@@ -207,8 +211,9 @@ let mouseCanvasX = 0;
 let mouseCanvasY = 0;
 let mouseShift   = false;
 
-/* Editing */
-let editAreaIdx  = -1;    /* index in areas[] currently selected (-1 = none)  */
+/* Editing. The page shows and edits the selected lens's areas, lensAreas();
+ * the camera gets the whole list, every lens's areas, in occupancy.areas. */
+let editAreaIdx  = -1;    /* index in lensAreas() currently selected (-1 = none) */
 let dragVertex   = -1;    /* vertex index being dragged (-1 = none)            */
 let dragPolygon  = false; /* true when dragging entire polygon                 */
 let dragLastX    = 0;
@@ -217,14 +222,20 @@ let isDragging   = false; /* true once pointer has moved since mousedown       *
 
 /* Live data */
 let liveDetections = [];
-const areaCounters  = {};    /* area.name → current counter object (all ever-seen labels) */
-const areaSeenLabels = {};   /* area.name → Set of labels ever counted ≥1 */
+const areaCounters  = {};    /* area.id → current counter object (all ever-seen labels) */
+const areaSeenLabels = {};   /* area.id → Set of labels ever counted ≥1 */
 let pollTimer       = null;
 
 /* ─────────────────────────────────────────────────────────────────── */
 /* Utilities                                                            */
 /* ─────────────────────────────────────────────────────────────────── */
 function areaColor(idx) { return AREA_COLORS[idx % AREA_COLORS.length]; }
+
+/* The selected lens's areas (an area without "lens" is on lens 1) */
+function lensAreas() {
+    const areas = (app && app.settings.occupancy.areas) || [];
+    return areas.filter(a => (parseInt(a.lens, 10) || 1) === DataQLens.current());
+}
 
 function hexToRgba(hex, alpha) {
     const r = parseInt(hex.slice(1,3),16), g = parseInt(hex.slice(3,5),16), b = parseInt(hex.slice(5,7),16);
@@ -283,7 +294,7 @@ function pointInPoly(poly, px, py) {
 
 function getCursor(px, py, shiftKey) {
     if (drawMode) return 'crosshair';
-    const areas = (app && app.settings.occupancy.areas) || [];
+    const areas = lensAreas();
     if (editAreaIdx >= 0 && areas[editAreaIdx]) {
         const poly = areas[editAreaIdx].polygon || [];
         if (poly.length && hitVertex(poly, px, py) >= 0)            return 'grab';
@@ -331,7 +342,7 @@ function escapeHtml(value) {
 /* Area list                                                            */
 /* ─────────────────────────────────────────────────────────────────── */
 function renderAreaList() {
-    const areas     = app.settings.occupancy.areas || [];
+    const areas     = lensAreas();
     const container = document.getElementById('area-list');
     container.innerHTML = '';
 
@@ -344,8 +355,8 @@ function renderAreaList() {
 
     areas.forEach((area, idx) => {
         const color   = areaColor(idx);
-        const seen    = areaSeenLabels[area.name] || new Set();
-        const counter = areaCounters[area.name]   || {};
+        const seen    = areaSeenLabels[area.id] || new Set();
+        const counter = areaCounters[area.id]   || {};
         let rows = '';
         for (const cls of seen)
             rows += `<tr><td>${escapeHtml(cls)}</td><td><strong>${escapeHtml(counter[cls] ?? 0)}</strong></td></tr>`;
@@ -391,24 +402,24 @@ function renderAreaList() {
     redrawCanvas();
 }
 
-function updateAreaCounterTable(areaId, areaName, counter) {
+function updateAreaCounterTable(areaId, counter) {
     const tbody = document.getElementById('counter-tbody-' + areaId);
     if (!tbody) return;
 
     /* Track which labels have ever had a count ≥ 1 */
-    if (!areaSeenLabels[areaName]) areaSeenLabels[areaName] = new Set();
-    const seen = areaSeenLabels[areaName];
+    if (!areaSeenLabels[areaId]) areaSeenLabels[areaId] = new Set();
+    const seen = areaSeenLabels[areaId];
     for (const [cls, val] of Object.entries(counter))
         if (val >= 1) seen.add(cls);
 
     /* Merge incoming counter into stored counter, preserving seen labels */
-    if (!areaCounters[areaName]) areaCounters[areaName] = {};
-    Object.assign(areaCounters[areaName], counter);
+    if (!areaCounters[areaId]) areaCounters[areaId] = {};
+    Object.assign(areaCounters[areaId], counter);
 
     /* Only render rows for labels that have been seen at least once */
     let html = '';
     for (const cls of seen)
-        html += `<tr><td>${escapeHtml(cls)}</td><td><strong>${escapeHtml(areaCounters[areaName][cls] ?? 0)}</strong></td></tr>`;
+        html += `<tr><td>${escapeHtml(cls)}</td><td><strong>${escapeHtml(areaCounters[areaId][cls] ?? 0)}</strong></td></tr>`;
     tbody.innerHTML = html || '<tr><td colspan="2" class="text-muted small">—</td></tr>';
 }
 
@@ -421,7 +432,7 @@ function redrawCanvas() {
     ctx.clearRect(0, 0, 1000, 1000);
 
     /* Committed areas */
-    const areas = (app && app.settings.occupancy.areas) || [];
+    const areas = lensAreas();
     areas.forEach((area, idx) => {
         if (!area.polygon || area.polygon.length < 3) return;
         const color    = areaColor(idx);
@@ -579,13 +590,14 @@ function commitPolygon() {
         showToast('A polygon needs at least 3 points.', 'warning');
         return;
     }
-    const areas  = app.settings.occupancy.areas || [];
+    const areas  = app.settings.occupancy.areas || [];   /* every lens's: ids are unique across lenses */
     const maxId  = areas.reduce((m, a) => Math.max(m, a.id || 0), 0);
-    const newIdx = areas.length;
+    const newIdx = lensAreas().length;
     areas.push({
         id:      maxId + 1,
         name:    'Area ' + (maxId + 1),
         active:  true,
+        lens:    DataQLens.current(),
         polygon: drawPoints.map(p => ({ x: p.x, y: p.y }))
     });
     app.settings.occupancy.areas = areas;
@@ -654,10 +666,10 @@ function startPolling() {
     pollTimer = setInterval(() => {
         $.getJSON('status', data => {
             const occStatus = (data && data.occupancy) ? data.occupancy : {};
-            (app.settings.occupancy.areas || []).forEach(area => {
+            lensAreas().forEach(area => {
                 const entry = occStatus['area_' + area.id];
                 if (entry && entry.counter)
-                    updateAreaCounterTable(area.id, area.name, entry.counter);
+                    updateAreaCounterTable(area.id, entry.counter);
             });
         });
     }, 2000);
@@ -720,7 +732,7 @@ function onMessageArrived(message) {
     const section = parts[1];
     let payload;
     try { payload = JSON.parse(message.payloadString); } catch(e) { return; }
-    if (!payload) return;
+    if (!payload || !DataQLens.matches(payload)) return;   /* another lens */
 
     if (section === 'detections') {
         liveDetections = payload.list || [];
@@ -730,8 +742,8 @@ function onMessageArrived(message) {
     if (section === 'occupancy' && payload.occupancy) {
         if (payload.area) {
             /* Per-area topic */
-            const area = (app.settings.occupancy.areas || []).find(a => a.name === payload.area);
-            if (area) updateAreaCounterTable(area.id, payload.area, payload.occupancy);
+            const area = lensAreas().find(a => a.name === payload.area);
+            if (area) updateAreaCounterTable(area.id, payload.occupancy);
         }
         /* Whole-frame fallback ignored (no area list shown in that mode) */
     }
@@ -753,10 +765,31 @@ function PlayVideo(aspect, rotation) {
     $('#video-view').css({ width: videoW + 'px', height: videoH + 'px' });
     const secure = location.protocol === 'https:' ? ' secure' : '';
     const player = '<media-stream-player hostname="' + window.location.hostname + '"'
+        + DataQLens.cameraAttr()
         + ' format="RTP_H264" compression="40" audio="0"'
         + ' resolution="' + vW + 'x' + vH + '"'
         + ' variant="basic" autoplay' + secure + '></media-stream-player>';
-    $('#video').append(player);
+    $('#video').empty().append(player);
+}
+
+/* Another lens: its own areas, live dots and video */
+async function changeLens() {
+    const content = document.getElementById('locationContent');
+    content.inert = true;
+    $('#video-view').css('visibility', 'hidden');
+    if (drawMode) cancelDrawMode();
+    editAreaIdx = -1;
+    dragVertex  = -1;
+    dragPolygon = false;
+    isDragging  = false;
+    liveDetections = [];
+    updateHint();
+    if (!await DataQLens.load(app)) return;
+    liveDetections = [];
+    PlayVideo(DataQLens.aspect(), app.settings.scene.rotation);
+    renderAreaList();
+    $('#video-view').css('visibility', 'visible');
+    content.inert = false;
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
@@ -816,8 +849,8 @@ $(document).ready(function() {
                 });
             }
 
-            renderAreaList();
-            PlayVideo(app.device.aspect || '16:9', app.settings.scene.rotation);
+            DataQLens.init(app, { holder: document.getElementById('lensSelect'), onChange: changeLens });
+            changeLens();
 
             /* Canvas event listeners */
             const canvas = document.getElementById('area-canvas');
@@ -827,7 +860,7 @@ $(document).ready(function() {
                 evt.preventDefault();
                 if (drawMode || editAreaIdx < 0) return;
                 const p    = canvasCoords(canvas, evt);
-                const area = (app.settings.occupancy.areas || [])[editAreaIdx];
+                const area = lensAreas()[editAreaIdx];
                 if (!area) return;
                 const vi = hitVertex(area.polygon, p.x, p.y);
                 if (vi < 0) return;
@@ -848,13 +881,13 @@ $(document).ready(function() {
                 mouseShift   = evt.shiftKey;
 
                 if (dragVertex >= 0 && editAreaIdx >= 0) {
-                    const area = (app.settings.occupancy.areas || [])[editAreaIdx];
+                    const area = lensAreas()[editAreaIdx];
                     if (area && area.polygon[dragVertex]) {
                         area.polygon[dragVertex] = { x: p.x, y: p.y };
                         isDragging = true;
                     }
                 } else if (dragPolygon && editAreaIdx >= 0) {
-                    const area = (app.settings.occupancy.areas || [])[editAreaIdx];
+                    const area = lensAreas()[editAreaIdx];
                     if (area) {
                         const dx = p.x - dragLastX, dy = p.y - dragLastY;
                         area.polygon.forEach(pt => { pt.x += dx; pt.y += dy; });
@@ -876,7 +909,7 @@ $(document).ready(function() {
 
                 if (drawMode) return; /* draw clicks handled by 'click' event */
 
-                const areas = app.settings.occupancy.areas || [];
+                const areas = lensAreas();
 
                 if (editAreaIdx >= 0) {
                     const area = areas[editAreaIdx];
