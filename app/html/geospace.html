@@ -1168,9 +1168,7 @@ function onMessageArrived(message) {
 			ctx.moveTo(detection.bx,detection.by);
 			ctx.lineTo(detection.cx,detection.cy);
 			ctx.rect(detection.x, detection.y, detection.w, detection.h);
-			var text = detection.class || "Undefined";
-			if (detection.hasOwnProperty("confidence"))
-				text += " " + detection.confidence;
+			var text = (detection.class || 'Unknown') + (detection.confidence != null ? ' ' + detection.confidence + '%' : '');
 
 			var age = "";
 			if (detection.hasOwnProperty("age")) {
@@ -1181,7 +1179,7 @@ function onMessageArrived(message) {
 					age = parseInt(detection.age/3600) + "h";
 				text += " " + age;
 			}
-			ctx.fillText(text, detection.x, detection.y-10);
+			ctx.fillText(text, detection.x, detection.y > 30 ? detection.y - 8 : detection.y + detection.h + 26);
 		}
 		ctx.stroke();
 	}

@@ -202,9 +202,7 @@ function DrawTrackers() {
 		ctx.moveTo(tracker.bx, tracker.by);
 		ctx.lineTo(tracker.cx, tracker.cy);
 		ctx.rect(tracker.x, tracker.y, tracker.w, tracker.h);
-		var text = tracker.class || "Undefined";
-		if (tracker.hasOwnProperty("confidence"))
-			text += " " + tracker.confidence;
+		var text = (tracker.class || 'Unknown') + (tracker.confidence != null ? ' ' + tracker.confidence + '%' : '');
 
 		var age = "";
 		if (tracker.hasOwnProperty("age")) {
@@ -215,7 +213,7 @@ function DrawTrackers() {
 				age = parseInt(tracker.age/3600) + "h";
 			text += " " + age;
 		}
-		ctx.fillText(text, tracker.x, tracker.y-10);
+		ctx.fillText(text, tracker.x, tracker.y > 30 ? tracker.y - 8 : tracker.y + tracker.h + 26);
 
 		// Add table row
 		const row = document.createElement('tr');
