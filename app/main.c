@@ -540,8 +540,11 @@ Check_Anomaly(cJSON* tracker) {
 
     cJSON* cxItem_a = cJSON_GetObjectItem(tracker, "cx");
     cJSON* cyItem_a = cJSON_GetObjectItem(tracker, "cy");
-    cJSON* bxItem_a = cJSON_GetObjectItem(tracker, "bx");
-    cJSON* byItem_a = cJSON_GetObjectItem(tracker, "by");
+    // An object that wakes from stillness (scene maxStill) has a new birth, but came in earlier
+    cJSON* entryX = cJSON_GetObjectItem(tracker, "entryX");
+    cJSON* entryY = cJSON_GetObjectItem(tracker, "entryY");
+    cJSON* bxItem_a = entryX ? entryX : cJSON_GetObjectItem(tracker, "bx");
+    cJSON* byItem_a = entryY ? entryY : cJSON_GetObjectItem(tracker, "by");
     if (!cxItem_a || !cyItem_a || !bxItem_a || !byItem_a) return;
     int cx = cxItem_a->valueint;
     int cy = cyItem_a->valueint;
@@ -550,7 +553,7 @@ Check_Anomaly(cJSON* tracker) {
 
     // AREA VALIDATION
 
-    // Check common entry/exit (use "bx/by" and "cx/cy" as your logic needs, typically both should match one common area)
+    // Check common entry/exit (use the entry position and "cx/cy" as your logic needs, typically both should match one common area)
     int found_common = 0;
     if (common && cJSON_GetArraySize(common)) {
         cJSON* item = common->child;
@@ -574,7 +577,10 @@ Check_Anomaly(cJSON* tracker) {
 
     found_common = 0;
     cJSON* activeExitCheck = cJSON_GetObjectItem(tracker, "active");
-    if (common && cJSON_GetArraySize(common) && activeExitCheck && activeExitCheck->type == cJSON_False) {
+    // An object hidden because it is still has not left the view
+    int left_view = activeExitCheck && activeExitCheck->type == cJSON_False &&
+                    !cJSON_IsTrue(cJSON_GetObjectItem(tracker, "hidden"));
+    if (common && cJSON_GetArraySize(common) && left_view) {
         cJSON* item = common->child;
         while(item && !found_common) {
             int x1 = cJSON_GetObjectItem(item,"x1")->valueint;
@@ -822,6 +828,9 @@ void Tracker_Data(cJSON *tracker, int timer) {
     cJSON_DeleteItemFromObject(tracker, "classConfidence");
     cJSON_DeleteItemFromObject(tracker, "previousTimestamp");
     cJSON_DeleteItemFromObject(tracker, "maxIdle");
+    cJSON_DeleteItemFromObject(tracker, "hidden");
+    cJSON_DeleteItemFromObject(tracker, "entryX");
+    cJSON_DeleteItemFromObject(tracker, "entryY");
 
     if (publishTracker) {
         snprintf(topic, sizeof(topic), "tracker/%s", ACAP_DEVICE_Prop("serial"));

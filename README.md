@@ -340,6 +340,8 @@ For VMS (Video Management Systems), a stateful event "anomaly" will be fired and
 **Hide still objects** — two new Detections settings per lens for scenes where people stay in one place but things are mistaken for people, such as gym machines:
 - *Hide still objects after* (`scene.maxStill`, seconds, default 0 = never): an object is hidden until its bounding box first moves, and again when the box has been still for this long. A box movement in a detection that passes the scene filter brings it back as a new birth. Set it longer than people normally rest, as hiding someone ends their path.
 - *Still threshold* (`scene.stillThreshold`, in 1/1000 of the image, default 2 = 0.2%): how far a side of the box must move to count. Raise it if unused machines still show up.
+- Detections below the scene confidence, or otherwise rejected by the scene filter, are only compared with each other, so a machine whose score goes up and down is still hidden. Someone the camera loses sight of for a while is not hidden for that time.
+- For anomaly detection, hiding is not an exit and coming back is not an entry, and the idle limit counts from when the object came back.
 - `idle`, `maxIdle` and occupancy's stationary/moving split work as before. Leave Max idle at Forever for this use, as it also hides people who exercise in one place.
 
 **Multilens cameras** — DataQ now uses all lenses of multisensor cameras (see [Multilens Cameras](#multilens-cameras)):

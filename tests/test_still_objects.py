@@ -1,7 +1,8 @@
 """Objects whose box never moves are hidden. python tests/test_still_objects.py
 
-Runs the production VOD_Data and update_trackers on a fake clock with scene maxStill, and
-reads the tracker messages and detections lists they publish.
+Runs the production VOD_Data and update_trackers on a fake clock with scene maxStill, passes
+the messages through Tracker_Data and Check_Anomaly in main.c, and reads the tracker messages
+and detections lists they publish.
 """
 from native_harness import APP, GLIB_STUBS, LENS_PAYLOAD, function, run
 
@@ -14,6 +15,9 @@ body = body.replace(clock, "static double fake_now, clock_error;\n"
                     "static double get_epoch_ms() { return fake_now + clock_error; }")
 body = body.replace(function(source, "static double get_monotonic_ms("),
                     "static double get_monotonic_ms() { return fake_now; }")
+main = (APP / "main.c").read_text(encoding="utf-8-sig")
+anomaly = "void " + function(main, "Check_Anomaly(cJSON* tracker)")
+tracker_data = function(main, "void Tracker_Data(")
 
 run(r'''
 #include <math.h>
@@ -32,13 +36,40 @@ run(r'''
 #define M_PI 3.14159265358979323846
 #endif
 ''' + GLIB_STUBS + r'''
-static const char* ACAP_DEVICE_Prop(const char *name) { (void)name; return NULL; }
+static const char* ACAP_DEVICE_Prop(const char *name) { return strcmp(name, "serial") == 0 ? "SN" : NULL; }
 ''' + LENS_PAYLOAD + body + r'''
+
+/* What Tracker_Data and Check_Anomaly use of the rest of the app */
+#define g_autoptr(type) type*
+#undef LOG_WARN
+#define LOG_WARN(...) do {} while (0)
+static int publishAnomaly = 1, publishTracker = 1, publishPath = 0, publishGeospace = 0;
+static const char *anomaly_settings;   /* the lens's "anomaly" settings, NULL for none */
+static int alarms;
+static void Fire_Anomaly(void) { alarms++; }
+static int Lens_Valid(int lens) { return lens == 1; }
+static cJSON* Lens_Get(int lens, const char *key) { (void)lens; (void)key; return anomaly_settings ? cJSON_Parse(anomaly_settings) : NULL; }
+static cJSON* ACAP_STATUS_Object(const char *group, const char *name) { (void)group; (void)name; return NULL; }
+static void ACAP_STATUS_SetObject(const char *group, const char *name, cJSON *data) { (void)group; (void)name; cJSON_Delete(data); }
+static cJSON* ProcessPaths(cJSON *tracker) { (void)tracker; return NULL; }
+static void Stitch_Path(cJSON *path) { (void)path; }
+static int GeoSpace_Active(int lens) { (void)lens; return 0; }
+static int GeoSpace_transform(int lens, int x, int y, double *lat, double *lon) { (void)lens; (void)x; (void)y; (void)lat; (void)lon; return 0; }
+static int MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
+    (void)topic; (void)qos; (void)retained;
+    CHECK(!cJSON_GetObjectItem(payload, "hidden"));   /* internal to the anomaly areas */
+    CHECK(!cJSON_GetObjectItem(payload, "entryX") && !cJSON_GetObjectItem(payload, "entryY"));
+    return 1;
+}
+static void Trackers_Snapshot_Keep(cJSON *tracker);
+''' + anomaly + "\n" + tracker_data + r'''
 
 static int count, active, listed;   /* tracker messages, the last one's active, last list's size */
 static double birth, idle;
-static void on_tracker(cJSON *tracker, int timer) {
-    (void)timer;
+static char reason[64];   /* the last message's anomaly, empty for none */
+static void Trackers_Snapshot_Keep(cJSON *tracker) {
+    cJSON *found = cJSON_GetObjectItem(tracker, "anomaly");
+    snprintf(reason, sizeof(reason), "%s", found ? found->valuestring : "");
     count++;
     active = cJSON_IsTrue(cJSON_GetObjectItem(tracker, "active"));
     birth = cJSON_GetObjectItem(tracker, "birth")->valuedouble;
@@ -63,13 +94,24 @@ static void observe(double now, const char *label, float confidence, int x, int 
     fake_now = now;
     VOD_Data(1, &object, 1, NULL);
 }
+/* The camera lists the object without a detection that DataQ accepts */
+static void unseen(double now) { observe(now, "human", 0, 0, 0, 0, 0, false); }
+/* It ends the track */
+static void gone(double now) {
+    vod_object_t object;
+    memset(&object, 0, sizeof(object));
+    strcpy(object.id, "1");
+    strcpy(object.class_name, "human");
+    fake_now = now;
+    VOD_Data(1, &object, 1, NULL);
+}
 static void box(double now, int x, int y, int w, int h) { observe(now, "human", 80, x, y, w, h, true); }
 static void timer_at(double now) { fake_now = now; update_trackers(NULL); }
 static void configure(const char *json) {
     cJSON *scene = cJSON_Parse(json);
     ObjectDetection_Config(1, scene, NULL);
     cJSON_Delete(scene);
-    count = active = listed = 0;
+    count = active = listed = alarms = 0;
 }
 /* The same box every 500 ms with the 1 s timer, in (from, to] */
 static void hold(double from, double to, int x, int y, int w, int h) {
@@ -80,7 +122,7 @@ static void hold(double from, double to, int x, int y, int w, int h) {
 }
 
 int main(void) {
-    trackerCallback = on_tracker;
+    trackerCallback = Tracker_Data;
     detectionsCallback = on_detections;
     const double t = 1000000;
 
@@ -198,6 +240,56 @@ int main(void) {
     for (int i = 1; i <= 60; i++) observe(t + 100 + i * 1000, "human", 40, 405 + 5 * (i % 2), 400, 50, 200, true);
     CHECK(active && listed == 1 && birth == t + 100);
 
+    /* but a score that goes up and down does not keep a thing visible: a rejected box that is
+     * off is not compared with one that passes, */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 460, 400, 50, 200);
+    CHECK(count == 1 && active);
+    for (int i = 1; i <= 60; i++) {
+        if (i % 5 == 0) observe(t + 100 + i * 1000, "human", 40, 460, 390, 50, 210, true);
+        else box(t + 100 + i * 1000, 460, 400, 50, 200);
+    }
+    CHECK(count == 2 && !active && listed == 0);
+    /* also when all of its last frames before it was hidden were rejected */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 460, 400, 50, 200);
+    for (int i = 1; i <= 15; i++) observe(t + 100 + i * 1000, "human", 40, 460, 390, 50, 210, true);
+    CHECK(count == 2 && !active);
+    box(t + 20000, 460, 400, 50, 200);
+    CHECK(count == 2 && listed == 0);
+    box(t + 20100, 465, 400, 50, 200);
+    CHECK(count == 3 && active && birth == t + 20100);
+
+    /* The first boxes of a new track can be far off while they are rejected. The object starts
+     * from the first one that passes, whatever the distance to and between those before it. */
+    configure("{\"confidence\":60,\"cog\":1,\"maxStill\":10}");
+    observe(t, "human", 40, 400, 340, 50, 200, true);
+    observe(t + 100, "human", 40, 480, 300, 50, 200, true);
+    box(t + 200, 400, 400, 50, 200);
+    hold(t + 200, t + 5200, 400, 400, 50, 200);
+    CHECK(count == 0 && listed == 0);
+    box(t + 5300, 405, 400, 50, 200);
+    CHECK(count == 1 && active && birth == t + 5300);
+
+    /* Time without a detection does not count as still: someone behind another person stays, */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    for (int i = 0; i <= 20; i++) box(t + i * 500, 400 + 8 * (i % 2), 400, 50, 200);
+    CHECK(count == 1 && active);
+    for (int i = 1; i <= 60; i++) {
+        unseen(t + 10000 + i * 500);
+        timer_at(t + 10000 + i * 500);
+        CHECK(active && listed == 1);
+    }
+    box(t + 40500, 408, 400, 50, 200);
+    CHECK(active && listed == 1 && birth == t + 500);
+    /* until a detection shows that the box has not moved */
+    for (int i = 1; i <= 30; i++) unseen(t + 40500 + i * 500);
+    CHECK(active);
+    box(t + 56000, 408, 400, 50, 200);
+    CHECK(!active);
+
     /* Idle counts on when a small movement shows an object again, */
     configure("{\"confidence\":60,\"maxStill\":10}");
     box(t, 400, 400, 50, 200);
@@ -236,6 +328,53 @@ int main(void) {
     hold(t + 1000, t + 121000, 410, 400, 50, 200);
     CHECK(!active && listed == 0);
     clock_error = 0;
+    /* also when the 1 s timer is the first to run after it. The repeats go on meanwhile. */
+    configure("{\"confidence\":60,\"maxStill\":120}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 410, 400, 50, 200);
+    clock_error = 6000;
+    timer_at(t + 200);
+    CHECK(count == 1 && active);
+    hold(t + 200, t + 60200, 410, 400, 50, 200);
+    CHECK(active && listed == 1 && birth == t + 100);
+    clock_error = -3600000;
+    int repeats = count;
+    hold(t + 60200, t + 70200, 410, 400, 50, 200);
+    CHECK(count >= repeats + 4 && active);
+    clock_error = 0;
+
+    /* The anomaly areas: hiding is not an exit and waking is not an entry. Here people come and
+     * go on the left, and someone rests in the middle. */
+    anomaly_settings = "{\"humans\":{\"common\":[{\"x1\":50,\"x2\":200,\"y1\":400,\"y2\":600}],\"settings\":{\"idle\":30}}}";
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    for (int i = 0; i <= 10; i++) box(t + i * 100, 100 + 40 * i, 400, 50, 200);
+    CHECK(active && !reason[0]);
+    hold(t + 1000, t + 21000, 500, 400, 50, 200);
+    CHECK(!active && listed == 0 && !reason[0]);
+    /* Nor does the time it was hidden raise an idle anomaly when it wakes, */
+    box(t + 61000, 505, 400, 50, 200);
+    CHECK(active && idle > 59 && !reason[0]);
+    timer_at(t + 63000);
+    CHECK(active && !reason[0] && alarms == 0);
+    /* but being idle in view does */
+    for (int i = 1; i <= 35; i++) box(t + 61000 + i * 1000, 505 + 5 * (i % 2), 400, 50, 200);
+    timer_at(t + 98000);
+    CHECK(active && strncmp(reason, "Idle", 4) == 0 && alarms > 0);
+    /* Leaving in the middle is still an invalid exit, */
+    gone(t + 98500);
+    CHECK(!active && strcmp(reason, "Invalid exit") == 0);
+    /* and so is first being seen there an invalid entry */
+    box(t + 99000, 500, 400, 50, 200);
+    box(t + 99100, 505, 400, 50, 200);
+    CHECK(active && strcmp(reason, "Invalid entry") == 0);
+    /* An object that maxIdle hides exits and enters as before */
+    configure("{\"confidence\":60,\"maxIdle\":10}");
+    for (int i = 0; i <= 10; i++) box(t + i * 100, 100 + 40 * i, 400, 50, 200);
+    hold(t + 1000, t + 21000, 500, 400, 50, 200);
+    CHECK(!active && strcmp(reason, "Invalid exit") == 0);
+    box(t + 22000, 560, 400, 50, 200);
+    CHECK(active && strcmp(reason, "Invalid entry") == 0);
+    anomaly_settings = NULL;
 
     puts("PASS: still objects stay hidden, and small box movements show and keep the others.");
     return 0;

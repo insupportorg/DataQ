@@ -82,6 +82,11 @@ static const NameMapEntry name_map[] = {
 #define NAME_MAP_SIZE (sizeof(name_map) / sizeof(name_map[0]))
 
 typedef struct {
+    bool seen;
+    int x, y, w, h;
+} od_box_t;
+
+typedef struct {
     char id[32];
     char class_name[64];
     int confidence;
@@ -93,8 +98,8 @@ typedef struct {
     int birth_box_x, birth_box_y, birth_box_w, birth_box_h; // bounding box snapshot at birth (matches bx/by)
     int dx, dy;
     double timestamp; // ms epoch of the last accepted observation
-    double last_listed; // ms epoch of the last scene that mentioned this id
-    double listed_mono; // the same moment on the monotonic clock (get_monotonic_ms)
+    double last_listed; // monotonic ms (get_monotonic_ms) of the last scene that mentioned this id
+    double last_seen; // monotonic ms of the last accepted observation
     double previousTimestamp; // ms epoch
     double birthTime; // ms epoch
     double birth_dwell; // seconds until the first significant movement of this segment
@@ -107,14 +112,15 @@ typedef struct {
     bool idle;
     bool sleep;
     bool still; // asleep because the box did not move: any box movement wakes it
-    int still_x, still_y, still_w, still_h; // box at its last movement
-    double box_moved_at; // monotonic ms of that movement, -INFINITY before the first one
+    od_box_t anchors[2]; // box at its last movement, in frames that the scene filter rejects [0] and passes [1]
+    double box_moved_at; // monotonic ms of the last movement, -INFINITY before the first one
+    int entry_cx, entry_cy; // where it came into view: bx/by, but kept when it wakes from stillness
 	double speed;
 	double maxSpeed;	
     double idle_duration; // seconds
     double max_idle_duration; // seconds
     double idle_start_time; // ms epoch
-    double last_published_tracker;  //The timestamp the tracker was published
+    double last_published_tracker;  // monotonic ms the tracker was published
     od_attribute_t *attributes; // Dynamically allocated array
     size_t num_attributes;      // Number of attributes
     bool active;
@@ -198,15 +204,22 @@ static double get_monotonic_ms() {
     return g_get_monotonic_time() / 1000.0;
 }
 
+// Idle can go on from before the segment's birth (a wake from stillness). The segment's
+// longest idle leaves that part out, so that it does not raise an idle anomaly on waking.
+static void update_idle(detection_cache_entry_t *entry, double now) {
+    entry->idle_duration = (now - entry->idle_start_time) / 1000.0;
+    double in_segment = fmin(entry->idle_duration, (now - entry->birthTime) / 1000.0);
+    if (in_segment > entry->max_idle_duration)
+        entry->max_idle_duration = floor((in_segment * 10) + 0.5) / 10.0;
+}
+
 // The camera still lists this id, but this scene added no accepted detection.
 // Keep the identity and the observation timestamp; let age and idle cover the hold.
-static void note_listed_repeat(detection_cache_entry_t *entry, double now) {
-    entry->last_listed = now;
+static void note_listed_repeat(detection_cache_entry_t *entry, double now, double mono) {
+    entry->last_listed = mono;
     entry->age = round(10.0 * ((now - entry->birthTime) / 1000.0)) / 10.0;
     entry->idle = true;
-    entry->idle_duration = (now - entry->idle_start_time) / 1000.0;
-    if (entry->idle_duration > entry->max_idle_duration)
-        entry->max_idle_duration = floor((entry->idle_duration * 10) + 0.5) / 10.0;
+    update_idle(entry, now);
 }
 
 // The tracker and detections messages carry, as maxConfidence, the highest confidence of a frame
@@ -233,8 +246,8 @@ static void note_confidence(detection_cache_entry_t *entry, const char *label, i
         entry->class_confidence = confidence;
 }
 
-static int tracker_is_stale(const detection_cache_entry_t *entry, double now) {
-    return now - entry->last_listed > STALE_TRACKER_TIMEOUT_MS;
+static int tracker_is_stale(const detection_cache_entry_t *entry, double mono) {
+    return mono - entry->last_listed > STALE_TRACKER_TIMEOUT_MS;
 }
 
 static void free_attributes(GHashTable *attrs) {
@@ -564,7 +577,8 @@ static void od_flush_callbacks(void) {
     g_main_context_invoke(NULL, od_dispatch_callbacks, NULL);
 }
 
-typedef enum { TRACKER_UPDATE, TRACKER_REPEAT, TRACKER_EXIT } tracker_event_t;
+/* TRACKER_HIDE is the exit of an object that turned still: it has not left the view */
+typedef enum { TRACKER_UPDATE, TRACKER_REPEAT, TRACKER_HIDE, TRACKER_EXIT } tracker_event_t;
 
 static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, tracker_event_t event) {
     if (!entry->valid || !entry->class_name[0] || entry->sleep)
@@ -608,7 +622,14 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
 	cJSON_AddNumberToObject(obj, "maxSpeed", entry->maxSpeed);
     cJSON_AddStringToObject(obj, "id", entry->id);
     Lens_Add_To_Payload(obj, entry->lens > 0 ? entry->lens : 1);
-    cJSON_AddBoolToObject(obj, "active", event != TRACKER_EXIT);
+    cJSON_AddBoolToObject(obj, "active", event != TRACKER_EXIT && event != TRACKER_HIDE);
+    /* For the anomaly entry/exit areas only: Tracker_Data removes these before it publishes */
+    if (event == TRACKER_HIDE)
+        cJSON_AddTrueToObject(obj, "hidden");
+    if (entry->entry_cx != entry->bx || entry->entry_cy != entry->by) {
+        cJSON_AddNumberToObject(obj, "entryX", entry->entry_cx);
+        cJSON_AddNumberToObject(obj, "entryY", entry->entry_cy);
+    }
     for (size_t a = 0; a < entry->num_attributes; ++a) {
         if (strlen(entry->attributes[a].name) && strlen(entry->attributes[a].value)) {
             const char* aKey = entry->attributes[a].name;
@@ -652,7 +673,7 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
                 cJSON_AddStringToObject(obj, entry->attributes[a].name, entry->attributes[a].value);
         }
     }
-    entry->last_published_tracker = get_epoch_ms();
+    entry->last_published_tracker = get_monotonic_ms();
     if (event != TRACKER_REPEAT)
         entry->previousTimestamp = entry->timestamp;
     cb_data->payload = obj;
@@ -664,19 +685,28 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
  * never move, such as an unused gym machine. It looks at every side of the box, as someone
  * exercising in one place hardly moves the COG, and is apart from idle, which needs a
  * movement of IDLE_THRESHOLD_PCT to end. */
-static bool box_shifted(const detection_cache_entry_t *entry, int x, int y, int w, int h, int threshold) {
-    return abs(x - entry->still_x) > threshold ||
-           abs(y - entry->still_y) > threshold ||
-           abs((x + w) - (entry->still_x + entry->still_w)) > threshold ||
-           abs((y + h) - (entry->still_y + entry->still_h)) > threshold;
+static bool box_shifted(const od_box_t *from, const od_box_t *to, int threshold) {
+    return abs(to->x - from->x) > threshold ||
+           abs(to->y - from->y) > threshold ||
+           abs((to->x + to->w) - (from->x + from->w)) > threshold ||
+           abs((to->y + to->h) - (from->y + from->h)) > threshold;
 }
 
-static void anchor_box(detection_cache_entry_t *entry, double moved_at, int x, int y, int w, int h) {
-    entry->still_x = x;
-    entry->still_y = y;
-    entry->still_w = w;
-    entry->still_h = h;
-    entry->box_moved_at = moved_at;
+/* Whether the box moved with this frame. The box of a detection that the scene filter rejects
+ * can be off by more than the threshold, so frames are only compared with earlier ones that
+ * the filter treated the same: a thing whose score goes up and down does not move by that.
+ * A small shift between rejected frames keeps a visible object, as a person who moves at a
+ * low score stays, but does not show a hidden one. */
+static bool note_box(detection_cache_entry_t *entry, const od_box_t *box, bool passes,
+                     bool significant, int threshold, double mono) {
+    od_box_t *anchor = &entry->anchors[passes];
+    bool hidden = entry->sleep && entry->still;
+    bool moved = significant ||
+                 ((passes || !hidden) && anchor->seen && box_shifted(anchor, box, threshold));
+    if (significant) entry->anchors[!passes].seen = false;  // it was for the place it left
+    if (moved) entry->box_moved_at = mono;
+    if (moved || !anchor->seen) *anchor = *box;
+    return moved;
 }
 
 // An object whose box has not moved yet is still from the start, not after maxStill.
@@ -693,7 +723,8 @@ static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
         if (!entry || entry->sleep) continue;
-        bool still = box_is_still(L, entry, entry->listed_mono);
+        // Up to the last observation: without a detection there is no telling if the box moved.
+        bool still = box_is_still(L, entry, entry->last_seen);
         if (!entry->valid || !entry->class_name[0]) {
             // Nothing is published of it now, so it falls asleep without an exit.
             entry->sleep = entry->still = still;
@@ -703,9 +734,9 @@ static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList
         bool active = entry->active && !idle_out && !still;
         if (!active) {
             // End this path before a later frame can reuse the id on wake.
-            queue_tracker(tracker_list, entry, TRACKER_EXIT);
+            entry->still = entry->active && !idle_out;
+            queue_tracker(tracker_list, entry, entry->still ? TRACKER_HIDE : TRACKER_EXIT);
             entry->sleep = entry->active;
-            entry->still = entry->sleep && !idle_out;
         }
         cJSON *obj = cJSON_CreateObject();
         if (!obj) continue;
@@ -897,8 +928,7 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             // timestamp stays at the last accepted observation; a real terminal ends it.
             detection_cache_entry_t *entry = (detection_cache_entry_t*)g_hash_table_lookup(detectionCache, obj->id);
             if (entry) {
-                note_listed_repeat(entry, now);
-                entry->listed_mono = mono;
+                note_listed_repeat(entry, now, mono);
                 if (!obj->active) entry->active = false;
             }
             continue;
@@ -940,8 +970,10 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
         bool valid = eligible && obj->confidence >= L->min_confidence;
         detection_cache_entry_t *entry = (detection_cache_entry_t*)g_hash_table_lookup(detectionCache, obj->id);
         bool new_segment = !entry;
-        bool still_idle = false;    // a small box movement shows it again: idle goes on
+        bool from_still = false;    // it wakes from stillness: it did not come into view here
+        bool still_idle = false;    // and by a small box movement: idle goes on
         double idle_since = entry ? entry->idle_start_time : now;
+        od_box_t box = { true, rx, ry, rw, rh };
         float dist = 0;
         if (!entry) {
             entry = calloc(1, sizeof(*entry));
@@ -957,21 +989,22 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
                 continue;
             }
             g_hash_table_insert(detectionCache, keycopy, entry);
-            anchor_box(entry, -INFINITY, rx, ry, rw, rh);
+            entry->box_moved_at = -INFINITY;
+            entry->anchors[valid] = box;
         } else {
+            // A hidden object starts from its first detection that passes the filter. The rejected
+            // ones before it can be far off, so no movement from or between them shows it.
+            bool waiting = entry->sleep && entry->still && !entry->valid;
+            if (waiting) {
+                entry->anchors[valid] = box;
+                if (valid) {
+                    entry->prev_cx = cx;
+                    entry->prev_cy = cy;
+                }
+            }
             dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
             bool significant = dist >= IDLE_THRESHOLD_PCT;
-            // The box of a detection that the scene filter rejects can be off by more than the
-            // threshold, so a small shift shows a hidden object only between frames that pass.
-            // For a visible object every frame counts: a person who moves is kept.
-            bool hidden = entry->sleep && entry->still;
-            bool comparable = !hidden || (valid && entry->valid);
-            bool box_moved = significant ||
-                             (comparable && box_shifted(entry, rx, ry, rw, rh, L->still_threshold));
-            if (box_moved)
-                anchor_box(entry, mono, rx, ry, rw, rh);
-            else if (hidden && valid && !entry->valid)
-                anchor_box(entry, entry->box_moved_at, rx, ry, rw, rh); // the first frame that passes
+            bool box_moved = !waiting && note_box(entry, &box, valid, significant, L->still_threshold, mono);
             bool left_cutoff = L->cutoff_active && entry->valid &&
                                inside_cutoff(L, entry->cx, entry->cy) && !inside_cutoff(L, cx, cy);
             // Close with the last visible observation before this frame changes the entry.
@@ -979,19 +1012,22 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             if (left_cutoff || !effective_label)
                 queue_tracker(&pending_tracker_callbacks, entry, TRACKER_EXIT);
             bool visible_again = entry->valid && !entry->class_name[0] && effective_label && !entry->sleep;
-            bool woken = entry->sleep && (entry->still ? box_moved : significant);
-            still_idle = woken && !significant && !left_cutoff;
-            if (still_idle && L->max_idle && (now - idle_since) / 1000.0 > L->max_idle) {
-                // maxIdle hides it by now too, and that takes a significant movement to end.
-                entry->still = false;
-                woken = still_idle = false;
-            }
+            // Once maxIdle would hide it too, that takes a significant movement to end.
+            bool idle_over = L->max_idle && (now - idle_since) / 1000.0 > L->max_idle;
+            bool woken = entry->sleep && !waiting &&
+                         (entry->still && !idle_over ? box_moved : significant);
+            from_still = woken && entry->still && !left_cutoff;
+            still_idle = from_still && !significant;
             new_segment = left_cutoff || visible_again || woken;
         }
 
         bool moved = dist >= IDLE_THRESHOLD_PCT;
         if (new_segment) {
             begin_segment(entry, now, cx, cy, rx, ry, rw, rh);
+            if (!from_still) {
+                entry->entry_cx = cx;
+                entry->entry_cy = cy;
+            }
             entry->sleep = entry->still = box_is_still(L, entry, mono);
             if (still_idle) {
                 entry->idle = true;
@@ -1017,15 +1053,11 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
                 entry->idle_start_time = now;
             }
         }
-        if (entry->idle) {
-            entry->idle_duration = (now - entry->idle_start_time) / 1000.0;
-            if (entry->idle_duration > entry->max_idle_duration)
-                entry->max_idle_duration = floor((entry->idle_duration * 10) + 0.5) / 10.0;
-        }
+        if (entry->idle)
+            update_idle(entry, now);
 
         entry->timestamp = now;
-        entry->last_listed = now;
-        entry->listed_mono = mono;
+        entry->last_listed = entry->last_seen = mono;
         entry->x = rx;
         entry->y = ry;
         entry->w = rw;
@@ -1125,6 +1157,7 @@ void ObjectDetection_Reset() {
 gboolean update_trackers(gpointer user_data) {
     g_mutex_lock(&detection_mutex);
     double now = get_epoch_ms();
+    double mono = get_monotonic_ms();
     GHashTableIter iter;
     gpointer key, value;
     GList *pending_callbacks = NULL;
@@ -1139,15 +1172,15 @@ gboolean update_trackers(gpointer user_data) {
             // Finalize it (active=false) so downstream consumers clear it, then evict it.
             // A listed repeat refreshes last_listed, so a camera that still has the id
             // does not die here and come back as a new birth.
-            if (tracker_is_stale(entry, now)) {
+            if (tracker_is_stale(entry, mono)) {
                 if( entry->valid && entry->active ) {
-                    note_listed_repeat(entry, now);
+                    note_listed_repeat(entry, now, mono);
                     queue_tracker(&pending_callbacks, entry, TRACKER_EXIT);
                 }
                 g_hash_table_iter_remove(&iter);
                 continue;
             }
-            if (entry->active && now - entry->last_published_tracker > 1500)
+            if (entry->active && mono - entry->last_published_tracker > 1500)
                 queue_tracker(&pending_callbacks, entry, TRACKER_REPEAT);
         }
     }
