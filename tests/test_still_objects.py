@@ -10,7 +10,10 @@ start_marker = "#define LOG_TRACE(fmt, args...) {}"
 start = source.index(start_marker) + len(start_marker)
 body = source[start:source.index("int ObjectDetection_Init(")]
 clock = function(source, "static double get_epoch_ms(")
-body = body.replace(clock, "static double fake_now;\nstatic double get_epoch_ms() { return fake_now; }")
+body = body.replace(clock, "static double fake_now, clock_error;\n"
+                    "static double get_epoch_ms() { return fake_now + clock_error; }")
+body = body.replace(function(source, "static double get_monotonic_ms("),
+                    "static double get_monotonic_ms() { return fake_now; }")
 
 run(r'''
 #include <math.h>
@@ -177,6 +180,62 @@ int main(void) {
     CHECK(count == 2 && listed == 0);
     observe(t + 30200, "human", 80, 420, 400, 50, 200, true);
     CHECK(count == 3 && active && birth == t + 30200);
+
+    /* A detection that the filter rejects cannot show a hidden object by a small shift, nor
+     * can the return to its normal box. A significant movement still can. */
+    configure("{\"confidence\":60,\"maxStill\":120}");
+    box(t, 400, 400, 50, 200);
+    observe(t + 100, "human", 15, 400, 390, 50, 210, true);
+    box(t + 200, 400, 400, 50, 200);
+    CHECK(count == 0 && listed == 0);
+    observe(t + 300, "human", 15, 460, 400, 50, 200, true);
+    CHECK(count == 1 && active && listed == 1);
+
+    /* A visible one is kept by its movements also while its score is low */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 405, 400, 50, 200);
+    for (int i = 1; i <= 60; i++) observe(t + 100 + i * 1000, "human", 40, 405 + 5 * (i % 2), 400, 50, 200, true);
+    CHECK(active && listed == 1 && birth == t + 100);
+
+    /* Idle counts on when a small movement shows an object again, */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 405, 400, 50, 200);
+    hold(t + 100, t + 30100, 405, 400, 50, 200);
+    CHECK(!active && listed == 0);
+    box(t + 31000, 410, 400, 50, 200);
+    CHECK(active && birth == t + 31000 && idle == 31);
+    /* and starts over with a significant one */
+    hold(t + 31000, t + 50000, 410, 400, 50, 200);
+    CHECK(!active && listed == 0);
+    box(t + 51000, 470, 400, 50, 200);
+    CHECK(active && birth == t + 51000 && idle == 0);
+
+    /* So maxIdle hides an object that jitters now and then as it does without maxStill */
+    configure("{\"confidence\":60,\"maxStill\":10,\"maxIdle\":60}");
+    box(t, 400, 400, 50, 200);
+    for (int i = 1; i <= 30; i++) {   /* a shift every 20 s for 10 minutes */
+        box(t + i * 20000 - 5000, 400 + 5 * ((i - 1) % 2), 400, 50, 200);
+        box(t + i * 20000, 400 + 5 * (i % 2), 400, 50, 200);
+        if (i == 2) CHECK(active && listed == 1);
+        if (i == 4) ended = count;
+        if (i >= 4) CHECK(!active && listed == 0 && count == ended);
+    }
+    box(t + 601000, 470, 400, 50, 200);
+    CHECK(count == ended + 1 && active && listed == 1);
+
+    /* A clock correction neither hides an object nor keeps it */
+    configure("{\"confidence\":60,\"maxStill\":120}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 410, 400, 50, 200);
+    clock_error = 600000;
+    box(t + 1000, 410, 400, 50, 200);
+    CHECK(count == 1 && active && listed == 1);
+    clock_error = -3600000;
+    hold(t + 1000, t + 121000, 410, 400, 50, 200);
+    CHECK(!active && listed == 0);
+    clock_error = 0;
 
     puts("PASS: still objects stay hidden, and small box movements show and keep the others.");
     return 0;

@@ -256,14 +256,26 @@ $(document).ready(function () {
     });
 });
 
+/* Selects a value that can also be set through the API: one that the list lacks gets its own
+ * option, as an empty selection would be saved as null. */
+function selectSetting(selector, value, label) {
+    const select = $(selector);
+    select.find('option[data-custom]').remove();   /* another lens's value */
+    const listed = select.find('option').toArray().some(function (o) { return o.value === String(value); });
+    if (!listed) select.append($('<option>').attr('data-custom', '').val(value).text(label));
+    select.val(String(value));
+}
+
 /* The scene settings, zones and video of the selected lens */
 function showLensSettings() {
     $('#scene-confidence').val(app.settings.scene.confidence);
     $('#scene-rotation').val(app.settings.scene.rotation);
     $('#scene-cog').val(app.settings.scene.cog);
     $('#scene-maxIdle').val(app.settings.scene.maxIdle);
-    $('#scene-maxStill').val(app.settings.scene.maxStill || 0);
-    $('#scene-stillThreshold').val(app.settings.scene.stillThreshold || 2);
+    const maxStill = app.settings.scene.maxStill || 0;
+    selectSetting('#scene-maxStill', maxStill, maxStill + 's');
+    const stillThreshold = app.settings.scene.stillThreshold || 2;
+    selectSetting('#scene-stillThreshold', stillThreshold, stillThreshold / 10 + '% of the image');
 
     /* Load zone data */
     const aoiPts = app.settings.scene.aoi_polygon;

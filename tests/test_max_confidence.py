@@ -11,6 +11,8 @@ start = source.index(start_marker) + len(start_marker)
 body = source[start:source.index("int ObjectDetection_Init(")]
 clock = function(source, "static double get_epoch_ms(")
 body = body.replace(clock, "static double fake_now;\nstatic double get_epoch_ms() { return fake_now; }")
+body = body.replace(function(source, "static double get_monotonic_ms("),
+                    "static double get_monotonic_ms() { return fake_now; }")
 main = (APP / "main.c").read_text(encoding="utf-8-sig")
 paths = "\n".join(function(main, signature) for signature in (
     "static void Path_Add_Box_From(", "static void Path_Add_Box(",

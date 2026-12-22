@@ -338,7 +338,7 @@ For VMS (Video Management Systems), a stateful event "anomaly" will be fired and
 ### Unreleased
 
 **Hide still objects** — two new Detections settings per lens for scenes where people stay in one place but things are mistaken for people, such as gym machines:
-- *Hide still objects after* (`scene.maxStill`, seconds, default 0 = never): an object is hidden until its bounding box first moves, and again when the box has been still for this long. Any box movement brings it back as a new birth. Set it longer than people normally rest, as hiding someone ends their path.
+- *Hide still objects after* (`scene.maxStill`, seconds, default 0 = never): an object is hidden until its bounding box first moves, and again when the box has been still for this long. A box movement in a detection that passes the scene filter brings it back as a new birth. Set it longer than people normally rest, as hiding someone ends their path.
 - *Still threshold* (`scene.stillThreshold`, in 1/1000 of the image, default 2 = 0.2%): how far a side of the box must move to count. Raise it if unused machines still show up.
 - `idle`, `maxIdle` and occupancy's stationary/moving split work as before. Leave Max idle at Forever for this use, as it also hides people who exercise in one place.
 

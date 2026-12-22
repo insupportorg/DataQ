@@ -94,6 +94,7 @@ typedef struct {
     int dx, dy;
     double timestamp; // ms epoch of the last accepted observation
     double last_listed; // ms epoch of the last scene that mentioned this id
+    double listed_mono; // the same moment on the monotonic clock (get_monotonic_ms)
     double previousTimestamp; // ms epoch
     double birthTime; // ms epoch
     double birth_dwell; // seconds until the first significant movement of this segment
@@ -107,7 +108,7 @@ typedef struct {
     bool sleep;
     bool still; // asleep because the box did not move: any box movement wakes it
     int still_x, still_y, still_w, still_h; // box at its last movement
-    double box_moved_at; // ms epoch of that movement, -INFINITY before the first one
+    double box_moved_at; // monotonic ms of that movement, -INFINITY before the first one
 	double speed;
 	double maxSpeed;	
     double idle_duration; // seconds
@@ -190,6 +191,11 @@ static double get_epoch_ms() {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (double)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+// For durations that a clock correction (NTP, a user setting the time) must not change.
+static double get_monotonic_ms() {
+    return g_get_monotonic_time() / 1000.0;
 }
 
 // The camera still lists this id, but this scene added no accepted detection.
@@ -674,8 +680,8 @@ static void anchor_box(detection_cache_entry_t *entry, double moved_at, int x, i
 }
 
 // An object whose box has not moved yet is still from the start, not after maxStill.
-static bool box_is_still(const od_lens_t *L, const detection_cache_entry_t *entry, double now) {
-    return L->max_still > 0 && now - entry->box_moved_at > L->max_still * 1000.0;
+static bool box_is_still(const od_lens_t *L, const detection_cache_entry_t *entry, double mono) {
+    return L->max_still > 0 && mono - entry->box_moved_at > L->max_still * 1000.0;
 }
 
 static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList **tracker_list) {
@@ -687,7 +693,7 @@ static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
         if (!entry || entry->sleep) continue;
-        bool still = box_is_still(L, entry, entry->last_listed);
+        bool still = box_is_still(L, entry, entry->listed_mono);
         if (!entry->valid || !entry->class_name[0]) {
             // Nothing is published of it now, so it falls asleep without an exit.
             entry->sleep = entry->still = still;
@@ -878,6 +884,7 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
     }
     GHashTable *detectionCache = L->cache;
     double now = get_epoch_ms();
+    double mono = get_monotonic_ms();
     GHashTableIter iter;
     gpointer key, value;
     GList *pending_tracker_callbacks = NULL;
@@ -891,6 +898,7 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             detection_cache_entry_t *entry = (detection_cache_entry_t*)g_hash_table_lookup(detectionCache, obj->id);
             if (entry) {
                 note_listed_repeat(entry, now);
+                entry->listed_mono = mono;
                 if (!obj->active) entry->active = false;
             }
             continue;
@@ -932,6 +940,8 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
         bool valid = eligible && obj->confidence >= L->min_confidence;
         detection_cache_entry_t *entry = (detection_cache_entry_t*)g_hash_table_lookup(detectionCache, obj->id);
         bool new_segment = !entry;
+        bool still_idle = false;    // a small box movement shows it again: idle goes on
+        double idle_since = entry ? entry->idle_start_time : now;
         float dist = 0;
         if (!entry) {
             entry = calloc(1, sizeof(*entry));
@@ -950,10 +960,18 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             anchor_box(entry, -INFINITY, rx, ry, rw, rh);
         } else {
             dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
-            bool box_moved = dist >= IDLE_THRESHOLD_PCT ||
-                             box_shifted(entry, rx, ry, rw, rh, L->still_threshold);
+            bool significant = dist >= IDLE_THRESHOLD_PCT;
+            // The box of a detection that the scene filter rejects can be off by more than the
+            // threshold, so a small shift shows a hidden object only between frames that pass.
+            // For a visible object every frame counts: a person who moves is kept.
+            bool hidden = entry->sleep && entry->still;
+            bool comparable = !hidden || (valid && entry->valid);
+            bool box_moved = significant ||
+                             (comparable && box_shifted(entry, rx, ry, rw, rh, L->still_threshold));
             if (box_moved)
-                anchor_box(entry, now, rx, ry, rw, rh);
+                anchor_box(entry, mono, rx, ry, rw, rh);
+            else if (hidden && valid && !entry->valid)
+                anchor_box(entry, entry->box_moved_at, rx, ry, rw, rh); // the first frame that passes
             bool left_cutoff = L->cutoff_active && entry->valid &&
                                inside_cutoff(L, entry->cx, entry->cy) && !inside_cutoff(L, cx, cy);
             // Close with the last visible observation before this frame changes the entry.
@@ -961,14 +979,24 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             if (left_cutoff || !effective_label)
                 queue_tracker(&pending_tracker_callbacks, entry, TRACKER_EXIT);
             bool visible_again = entry->valid && !entry->class_name[0] && effective_label && !entry->sleep;
-            bool woken = entry->sleep && (entry->still ? box_moved : dist >= IDLE_THRESHOLD_PCT);
+            bool woken = entry->sleep && (entry->still ? box_moved : significant);
+            still_idle = woken && !significant && !left_cutoff;
+            if (still_idle && L->max_idle && (now - idle_since) / 1000.0 > L->max_idle) {
+                // maxIdle hides it by now too, and that takes a significant movement to end.
+                entry->still = false;
+                woken = still_idle = false;
+            }
             new_segment = left_cutoff || visible_again || woken;
         }
 
         bool moved = dist >= IDLE_THRESHOLD_PCT;
         if (new_segment) {
             begin_segment(entry, now, cx, cy, rx, ry, rw, rh);
-            entry->sleep = entry->still = box_is_still(L, entry, now);
+            entry->sleep = entry->still = box_is_still(L, entry, mono);
+            if (still_idle) {
+                entry->idle = true;
+                entry->idle_start_time = idle_since;
+            }
         } else if (moved) {
             distinct_direction_change(entry, cx, cy);
             if (entry->distance == 0)
@@ -988,6 +1016,8 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
                 entry->idle = true;
                 entry->idle_start_time = now;
             }
+        }
+        if (entry->idle) {
             entry->idle_duration = (now - entry->idle_start_time) / 1000.0;
             if (entry->idle_duration > entry->max_idle_duration)
                 entry->max_idle_duration = floor((entry->idle_duration * 10) + 0.5) / 10.0;
@@ -995,6 +1025,7 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
 
         entry->timestamp = now;
         entry->last_listed = now;
+        entry->listed_mono = mono;
         entry->x = rx;
         entry->y = ry;
         entry->w = rw;
