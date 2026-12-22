@@ -103,7 +103,8 @@ typedef struct {
     double previousTimestamp; // ms epoch
     double birthTime; // ms epoch
     double birth_dwell; // seconds until the first significant movement of this segment
-    int prev_cx, prev_cy;
+    int prev_cx, prev_cy; // last sampled point of this segment
+    int idle_cx, idle_cy; // last significant movement, kept across small wakes
 	double prev_angle;
 	int directions;
     int distance;
@@ -889,10 +890,7 @@ static void begin_segment(detection_cache_entry_t *entry, double now, int cx, in
     entry->distance = 0;
     entry->speed = 0;
     entry->maxSpeed = 0;
-    entry->idle = false;
     entry->sleep = false;
-    entry->idle_start_time = now;
-    entry->idle_duration = 0;
     entry->max_idle_duration = 0;
     entry->class_confidence = 0;
 }
@@ -972,9 +970,8 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
         bool new_segment = !entry;
         bool from_still = false;    // it wakes from stillness: it did not come into view here
         bool still_idle = false;    // and by a small box movement: idle goes on
-        double idle_since = entry ? entry->idle_start_time : now;
         od_box_t box = { true, rx, ry, rw, rh };
-        float dist = 0;
+        bool moved = false;
         if (!entry) {
             entry = calloc(1, sizeof(*entry));
             if (!entry) {
@@ -991,20 +988,17 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             g_hash_table_insert(detectionCache, keycopy, entry);
             entry->box_moved_at = -INFINITY;
             entry->anchors[valid] = box;
-        } else {
-            // A hidden object starts from its first detection that passes the filter. The rejected
-            // ones before it can be far off, so no movement from or between them shows it.
-            bool waiting = entry->sleep && entry->still && !entry->valid;
-            if (waiting) {
-                entry->anchors[valid] = box;
-                if (valid) {
-                    entry->prev_cx = cx;
-                    entry->prev_cy = cy;
-                }
+        } else if (entry->sleep && entry->still && !entry->valid) {
+            // Start the entry position and idle clock at the first passing box.
+            // It is still hidden until a subsequent observation shows movement.
+            if (valid) {
+                entry->anchors[0].seen = false;
+                entry->anchors[1] = box;
+                new_segment = true;
             }
-            dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
-            bool significant = dist >= IDLE_THRESHOLD_PCT;
-            bool box_moved = !waiting && note_box(entry, &box, valid, significant, L->still_threshold, mono);
+        } else {
+            moved = calc_distance(entry->idle_cx, entry->idle_cy, cx, cy) >= IDLE_THRESHOLD_PCT;
+            bool box_moved = note_box(entry, &box, valid, moved, L->still_threshold, mono);
             bool left_cutoff = L->cutoff_active && entry->valid &&
                                inside_cutoff(L, entry->cx, entry->cy) && !inside_cutoff(L, cx, cy);
             // Close with the last visible observation before this frame changes the entry.
@@ -1013,15 +1007,13 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
                 queue_tracker(&pending_tracker_callbacks, entry, TRACKER_EXIT);
             bool visible_again = entry->valid && !entry->class_name[0] && effective_label && !entry->sleep;
             // Once maxIdle would hide it too, that takes a significant movement to end.
-            bool idle_over = L->max_idle && (now - idle_since) / 1000.0 > L->max_idle;
-            bool woken = entry->sleep && !waiting &&
-                         (entry->still && !idle_over ? box_moved : significant);
+            bool idle_over = L->max_idle && (now - entry->idle_start_time) / 1000.0 > L->max_idle;
+            bool woken = entry->sleep && (entry->still && !idle_over ? box_moved : moved);
             from_still = woken && entry->still && !left_cutoff;
-            still_idle = from_still && !significant;
+            still_idle = from_still && !moved;
             new_segment = left_cutoff || visible_again || woken;
         }
 
-        bool moved = dist >= IDLE_THRESHOLD_PCT;
         if (new_segment) {
             begin_segment(entry, now, cx, cy, rx, ry, rw, rh);
             if (!from_still) {
@@ -1029,29 +1021,31 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
                 entry->entry_cy = cy;
             }
             entry->sleep = entry->still = box_is_still(L, entry, mono);
-            if (still_idle) {
-                entry->idle = true;
-                entry->idle_start_time = idle_since;
-            }
         } else if (moved) {
             distinct_direction_change(entry, cx, cy);
             if (entry->distance == 0)
                 entry->birth_dwell = fmax(0.0, (now - entry->birthTime) / 1000.0);
-            entry->distance += dist;
+            entry->distance += calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
             if (entry->age > 1)
                 entry->speed = floor((entry->distance / entry->age) + 0.5);
             if (entry->speed > entry->maxSpeed)
                 entry->maxSpeed = entry->speed;
             entry->prev_cx = cx;
             entry->prev_cy = cy;
+        }
+
+        // A small wake starts a new path but keeps both the idle time and its reference point.
+        if (still_idle) {
+            entry->idle = true;
+        } else if (new_segment || moved) {
+            entry->idle_cx = cx;
+            entry->idle_cy = cy;
             entry->idle = false;
             entry->idle_duration = 0;
             entry->idle_start_time = now;
-        } else {
-            if (!entry->idle) {
-                entry->idle = true;
-                entry->idle_start_time = now;
-            }
+        } else if (!entry->idle) {
+            entry->idle = true;
+            entry->idle_start_time = now;
         }
         if (entry->idle)
             update_idle(entry, now);

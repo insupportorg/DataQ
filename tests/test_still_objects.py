@@ -65,7 +65,7 @@ static void Trackers_Snapshot_Keep(cJSON *tracker);
 ''' + anomaly + "\n" + tracker_data + r'''
 
 static int count, active, listed;   /* tracker messages, the last one's active, last list's size */
-static double birth, idle;
+static double birth, idle, distance;
 static char reason[64];   /* the last message's anomaly, empty for none */
 static void Trackers_Snapshot_Keep(cJSON *tracker) {
     cJSON *found = cJSON_GetObjectItem(tracker, "anomaly");
@@ -74,6 +74,7 @@ static void Trackers_Snapshot_Keep(cJSON *tracker) {
     active = cJSON_IsTrue(cJSON_GetObjectItem(tracker, "active"));
     birth = cJSON_GetObjectItem(tracker, "birth")->valuedouble;
     idle = cJSON_GetObjectItem(tracker, "idle")->valuedouble;
+    distance = cJSON_GetObjectItem(tracker, "distance")->valuedouble;
     cJSON_Delete(tracker);
 }
 static void on_detections(cJSON *list, int lens) {
@@ -304,6 +305,28 @@ int main(void) {
     box(t + 51000, 470, 400, 50, 200);
     CHECK(active && birth == t + 51000 && idle == 0);
 
+    /* Two small steps cross the idle threshold together. Only the second step belongs
+     * to the path that started when the first step made the object visible. */
+    configure("{\"confidence\":60,\"maxStill\":120}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 430, 400, 50, 200);
+    CHECK(active && idle > 0 && distance == 0);
+    box(t + 300, 460, 400, 50, 200);
+    CHECK(count == 2 && idle == 0 && birth == t + 100 && distance == 3);
+
+    /* One step per wake keeps a slow walker moving even past maxIdle. */
+    configure("{\"confidence\":60,\"maxStill\":10,\"maxIdle\":60}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 460, 400, 50, 200);
+    for (int i = 1; i <= 5; i++) {
+        double step = t + 100 + i * 15000;
+        hold(step - 15000, step - 500, 460 + 30 * (i - 1), 400, 50, 200);
+        CHECK(!active && listed == 0);
+        box(step, 460 + 30 * i, 400, 50, 200);
+        CHECK(active && listed == 1 && birth == step && distance == 0);
+        CHECK(i % 2 ? idle > 10 : idle == 0);
+    }
+
     /* So maxIdle hides an object that jitters now and then as it does without maxStill */
     configure("{\"confidence\":60,\"maxStill\":10,\"maxIdle\":60}");
     box(t, 400, 400, 50, 200);
@@ -346,6 +369,22 @@ int main(void) {
     /* The anomaly areas: hiding is not an exit and waking is not an entry. Here people come and
      * go on the left, and someone rests in the middle. */
     anomaly_settings = "{\"humans\":{\"common\":[{\"x1\":50,\"x2\":200,\"y1\":400,\"y2\":600}],\"settings\":{\"idle\":30}}}";
+    /* The first passing box sets both the entry area and the idle clock, even after
+     * more than maxIdle spent below the confidence threshold elsewhere. */
+    configure("{\"confidence\":60,\"maxStill\":10,\"maxIdle\":10}");
+    for (int i = 0; i < 30; i++) observe(t + 500 * i, "human", 40, 400, 400, 50, 200, true);
+    box(t + 15000, 100, 400, 50, 200);
+    CHECK(count == 0 && listed == 0);
+    box(t + 15100, 105, 400, 50, 200);
+    CHECK(count == 1 && active && idle == 0.1 && !reason[0] && alarms == 0);
+
+    /* A rejected box inside the entry area cannot mask an invalid entry either. */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    observe(t, "human", 40, 100, 400, 50, 200, true);
+    box(t + 100, 400, 400, 50, 200);
+    box(t + 200, 405, 400, 50, 200);
+    CHECK(active && strcmp(reason, "Invalid entry") == 0);
+
     configure("{\"confidence\":60,\"maxStill\":10}");
     for (int i = 0; i <= 10; i++) box(t + i * 100, 100 + 40 * i, 400, 50, 200);
     CHECK(active && !reason[0]);

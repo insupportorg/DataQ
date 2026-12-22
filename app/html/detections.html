@@ -274,7 +274,7 @@ function showLensSettings() {
     $('#scene-maxIdle').val(app.settings.scene.maxIdle);
     const maxStill = app.settings.scene.maxStill || 0;
     selectSetting('#scene-maxStill', maxStill, maxStill + 's');
-    const stillThreshold = app.settings.scene.stillThreshold || 2;
+    const stillThreshold = app.settings.scene.stillThreshold ?? 2;
     selectSetting('#scene-stillThreshold', stillThreshold, stillThreshold / 10 + '% of the image');
 
     /* Load zone data */

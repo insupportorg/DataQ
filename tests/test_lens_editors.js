@@ -77,6 +77,37 @@ for (const [page, contentId] of [['occupancy', 'locationContent'], ['advanced', 
     });
 }
 
+test('detections preserves a zero still threshold on save and defaults a missing one', () => {
+    const html = fs.readFileSync(path.join(htmlDir, 'detections.html'), 'utf8');
+    const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const values = new Map(), clicks = new Map();
+    const $ = selector => ({
+        ready() {},
+        click(fn) { clicks.set(selector, fn); },
+        val(value) {
+            if (!arguments.length) return values.get(selector);
+            values.set(selector, String(value));
+        }
+    });
+    let saved;
+    const context = vm.createContext({ $, document: { addEventListener() {} }, window: { addEventListener() {} },
+        DataQLens: {
+            aspect() {},
+            save({ scene }) { saved = scene.stillThreshold; return { done() { return this; }, fail() {} }; }
+        }
+    });
+    vm.runInContext(source + '\n' +
+        'selectSetting = (selector, value) => $(selector).val(value);' +
+        'PlayVideo = initPolyEditor = switchTab = updateAoiStatus = renderExclList = () => {};', context);
+    for (const [threshold, expected] of [[0, 0], [7, 7], [undefined, 2]]) {
+        context.scene = { stillThreshold: threshold };
+        vm.runInContext('app = { settings: { scene } }; showLensSettings();', context);
+        assert.equal(values.get('#scene-stillThreshold'), String(expected));
+        clicks.get('#btn-save')();
+        assert.equal(saved, expected);
+    }
+});
+
 test('a sole active secondary lens selects its own camera channel', () => {
     const c = vm.createContext({window: {}, location: {search: ''}});
     vm.runInContext(lensJs, c);
