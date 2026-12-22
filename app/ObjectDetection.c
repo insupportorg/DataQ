@@ -105,6 +105,9 @@ typedef struct {
     bool valid;
     bool idle;
     bool sleep;
+    bool still; // asleep because the box did not move: any box movement wakes it
+    int still_x, still_y, still_w, still_h; // box at its last movement
+    double box_moved_at; // ms epoch of that movement, -INFINITY before the first one
 	double speed;
 	double maxSpeed;	
     double idle_duration; // seconds
@@ -149,6 +152,8 @@ typedef struct {
     od_exclusion_t exclusions[OD_MAX_EXCLUSIONS];
     int exclusion_count;
     cJSON *blacklist;           /* Own copy of the scene's ignoreClass */
+    int max_still;              /* Seconds without box movement before hiding, 0 = never hide */
+    int still_threshold;        /* A side must move more than this, in [0..1000] units */
 } od_lens_t;
 
 #define OD_LENS_DEFAULTS { NULL, 50, 0, 0, 1.0, 0, 10, 800, 10, 800, 0, 50, 50, 950, 950 }
@@ -382,6 +387,8 @@ void ObjectDetection_Config(int lens, cJSON* data, const char* aspect) {
     L->rotation = cJSON_GetObjectItem(data, "rotation") ? cJSON_GetObjectItem(data, "rotation")->valueint : 0;
     L->aspect = od_frame_aspect(aspect ? aspect : ACAP_DEVICE_Prop("aspect"), L->rotation);
     L->max_idle = cJSON_GetObjectItem(data, "maxIdle") ? cJSON_GetObjectItem(data, "maxIdle")->valueint : 0;
+    L->max_still = cJSON_GetObjectItem(data, "maxStill") ? cJSON_GetObjectItem(data, "maxStill")->valueint : 0;
+    L->still_threshold = cJSON_GetObjectItem(data, "stillThreshold") ? cJSON_GetObjectItem(data, "stillThreshold")->valueint : 2;
     cJSON *ignore = cJSON_GetObjectItem(data, "ignoreClass");
     if (L->blacklist) cJSON_Delete(L->blacklist);
     L->blacklist = ignore ? cJSON_Duplicate(ignore, 1) : NULL;
@@ -647,6 +654,30 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
     *trackers = g_list_prepend(*trackers, cb_data);
 }
 
+/* Stillness (scene maxStill, stillThreshold) hides things that are taken for a person but
+ * never move, such as an unused gym machine. It looks at every side of the box, as someone
+ * exercising in one place hardly moves the COG, and is apart from idle, which needs a
+ * movement of IDLE_THRESHOLD_PCT to end. */
+static bool box_shifted(const detection_cache_entry_t *entry, int x, int y, int w, int h, int threshold) {
+    return abs(x - entry->still_x) > threshold ||
+           abs(y - entry->still_y) > threshold ||
+           abs((x + w) - (entry->still_x + entry->still_w)) > threshold ||
+           abs((y + h) - (entry->still_y + entry->still_h)) > threshold;
+}
+
+static void anchor_box(detection_cache_entry_t *entry, double moved_at, int x, int y, int w, int h) {
+    entry->still_x = x;
+    entry->still_y = y;
+    entry->still_w = w;
+    entry->still_h = h;
+    entry->box_moved_at = moved_at;
+}
+
+// An object whose box has not moved yet is still from the start, not after maxStill.
+static bool box_is_still(const od_lens_t *L, const detection_cache_entry_t *entry, double now) {
+    return L->max_still > 0 && now - entry->box_moved_at > L->max_still * 1000.0;
+}
+
 static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList **tracker_list) {
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return NULL;
@@ -655,12 +686,20 @@ static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList
     g_hash_table_iter_init(&iter, cache);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         detection_cache_entry_t *entry = (detection_cache_entry_t*)value;
-        if (!entry || !entry->valid || !entry->class_name[0] || entry->sleep) continue;
-        bool active = entry->active && !(L->max_idle && entry->idle_duration > L->max_idle);
+        if (!entry || entry->sleep) continue;
+        bool still = box_is_still(L, entry, entry->last_listed);
+        if (!entry->valid || !entry->class_name[0]) {
+            // Nothing is published of it now, so it falls asleep without an exit.
+            entry->sleep = entry->still = still;
+            continue;
+        }
+        bool idle_out = L->max_idle && entry->idle_duration > L->max_idle;
+        bool active = entry->active && !idle_out && !still;
         if (!active) {
             // End this path before a later frame can reuse the id on wake.
             queue_tracker(tracker_list, entry, TRACKER_EXIT);
             entry->sleep = entry->active;
+            entry->still = entry->sleep && !idle_out;
         }
         cJSON *obj = cJSON_CreateObject();
         if (!obj) continue;
@@ -908,8 +947,13 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
                 continue;
             }
             g_hash_table_insert(detectionCache, keycopy, entry);
+            anchor_box(entry, -INFINITY, rx, ry, rw, rh);
         } else {
             dist = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
+            bool box_moved = dist >= IDLE_THRESHOLD_PCT ||
+                             box_shifted(entry, rx, ry, rw, rh, L->still_threshold);
+            if (box_moved)
+                anchor_box(entry, now, rx, ry, rw, rh);
             bool left_cutoff = L->cutoff_active && entry->valid &&
                                inside_cutoff(L, entry->cx, entry->cy) && !inside_cutoff(L, cx, cy);
             // Close with the last visible observation before this frame changes the entry.
@@ -917,12 +961,14 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             if (left_cutoff || !effective_label)
                 queue_tracker(&pending_tracker_callbacks, entry, TRACKER_EXIT);
             bool visible_again = entry->valid && !entry->class_name[0] && effective_label && !entry->sleep;
-            new_segment = left_cutoff || visible_again || (entry->sleep && dist >= IDLE_THRESHOLD_PCT);
+            bool woken = entry->sleep && (entry->still ? box_moved : dist >= IDLE_THRESHOLD_PCT);
+            new_segment = left_cutoff || visible_again || woken;
         }
 
         bool moved = dist >= IDLE_THRESHOLD_PCT;
         if (new_segment) {
             begin_segment(entry, now, cx, cy, rx, ry, rw, rh);
+            entry->sleep = entry->still = box_is_still(L, entry, now);
         } else if (moved) {
             distinct_direction_change(entry, cx, cy);
             if (entry->distance == 0)

@@ -24,6 +24,7 @@ DataQ makes integration and solution development easier by publishing purpose-bu
 - Polygon Area of Interest and exclusion zones
 - Min/max object width and height
 - Max idle time (when objects are considered to be part of background)
+- Still objects (things mistaken for people that never move, such as unused gym machines)
 
 **Target Users**
 - System integrators
@@ -335,6 +336,11 @@ For VMS (Video Management Systems), a stateful event "anomaly" will be fired and
 ## History
 
 ### Unreleased
+
+**Hide still objects** — two new Detections settings per lens for scenes where people stay in one place but things are mistaken for people, such as gym machines:
+- *Hide still objects after* (`scene.maxStill`, seconds, default 0 = never): an object is hidden until its bounding box first moves, and again when the box has been still for this long. Any box movement brings it back as a new birth. Set it longer than people normally rest, as hiding someone ends their path.
+- *Still threshold* (`scene.stillThreshold`, in 1/1000 of the image, default 2 = 0.2%): how far a side of the box must move to count. Raise it if unused machines still show up.
+- `idle`, `maxIdle` and occupancy's stationary/moving split work as before. Leave Max idle at Forever for this use, as it also hides people who exercise in one place.
 
 **Multilens cameras** — DataQ now uses all lenses of multisensor cameras (see [Multilens Cameras](#multilens-cameras)):
 - One object detection subscription per lens, up to the number the camera can analyse at once (at most 8). Lens 1 failing is fatal as before; another lens failing is logged and skipped.

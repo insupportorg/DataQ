@@ -2032,6 +2032,10 @@ void HandleVersionUpdateConfigurations(cJSON* settings) {
     }
     if (!cJSON_GetObjectItem(scene, "maxIdle"))
         cJSON_AddNumberToObject(scene, "maxIdle", 0);
+    if (!cJSON_GetObjectItem(scene, "maxStill"))
+        cJSON_AddNumberToObject(scene, "maxStill", 0);
+    if (!cJSON_GetObjectItem(scene, "stillThreshold"))
+        cJSON_AddNumberToObject(scene, "stillThreshold", 2);
     if (!cJSON_GetObjectItem(scene, "tracker_confidence"))
         cJSON_AddTrueToObject(scene, "tracker_confidence");
     if (!cJSON_GetObjectItem(scene, "hanging_objects"))
