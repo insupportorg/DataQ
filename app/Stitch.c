@@ -272,6 +272,9 @@ static cJSON* merge_paths(cJSON* a, cJSON* b, int allow_class_switch) {
         }
     }
     cJSON_ReplaceItemInObjectCaseSensitive(merged, "distance", cJSON_CreateNumber(distA+distB+between));
+    // The merged path ends as b does (see Stitch_Path); its start and "resumed" are a's
+    if(cJSON_IsTrue(cJSON_GetObjectItem(b, "hidden")))
+        cJSON_AddTrueToObject(merged, "hidden");
     // Add a merged id or flag if you wish here
 
     return merged;
@@ -296,6 +299,10 @@ static cJSON* merge_paths(cJSON* a, cJSON* b, int allow_class_switch) {
  *
  * Best-match scoring: all candidates are evaluated; the one with the lowest
  * combined angular + temporal penalty is chosen.
+ *
+ * An object hidden by scene maxStill was not occluded: it stays in view, next to
+ * whoever passes. So an end with "hidden" is no death_in, and a start with
+ * "resumed" (it moved again) no birth_in. The path's other end still counts.
  */
 void Stitch_Path(cJSON* path) {
     if(!path) return;
@@ -319,8 +326,10 @@ void Stitch_Path(cJSON* path) {
     int sx = sx_obj->valueint, sy = sy_obj->valueint;
     int ex = ex_obj->valueint, ey = ey_obj->valueint;
 
-    bool birth_in = (sx >= cfg->x1 && sx <= cfg->x2 && sy >= cfg->y1 && sy <= cfg->y2);
-    bool death_in = (ex >= cfg->x1 && ex <= cfg->x2 && ey >= cfg->y1 && ey <= cfg->y2);
+    bool birth_in = (sx >= cfg->x1 && sx <= cfg->x2 && sy >= cfg->y1 && sy <= cfg->y2) &&
+                    !cJSON_IsTrue(cJSON_GetObjectItem(path, "resumed"));
+    bool death_in = (ex >= cfg->x1 && ex <= cfg->x2 && ey >= cfg->y1 && ey <= cfg->y2) &&
+                    !cJSON_IsTrue(cJSON_GetObjectItem(path, "hidden"));
 
     /* Path touches neither side of stitch area → pass through unchanged */
     if(!birth_in && !death_in) {
@@ -467,7 +476,8 @@ void Stitch_Path(cJSON* path) {
         }
         int mex = mex_obj->valueint, mey = mey_obj->valueint;
         bool merged_death_in = (mex >= cfg->x1 && mex <= cfg->x2 &&
-                                 mey >= cfg->y1 && mey <= cfg->y2);
+                                 mey >= cfg->y1 && mey <= cfg->y2) &&
+                                !cJSON_IsTrue(cJSON_GetObjectItem(merged, "hidden"));
         if(merged_death_in) {
             /* Still ends inside → hold as a (death_in) segment for further stitching */
             int hold_timeout = cfg->duration * STITCH_HOLD_TIMEOUT_MULTIPLIER;

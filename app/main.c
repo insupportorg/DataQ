@@ -232,6 +232,9 @@ cJSON* ProcessPaths(cJSON* tracker) {
         cJSON_AddNumberToObject(path, "dwell", birthDwell);
         cJSON_AddStringToObject(path, "id", id);
         Lens_Add_To_Payload(path, lens);
+        // For Stitch.c: it went on from where scene maxStill hid the object
+        if (cJSON_IsTrue(cJSON_GetObjectItem(tracker, "resumed")))
+            cJSON_AddTrueToObject(path, "resumed");
 
         cJSON* face = cJSON_GetObjectItem(tracker, "face");
         if (face) cJSON_AddBoolToObject(path, "face", cJSON_IsTrue(face));
@@ -390,6 +393,10 @@ cJSON* ProcessPaths(cJSON* tracker) {
             cJSON_ReplaceItemInObject(path, "distance", cJSON_CreateNumber(distance));
             Path_Update_Class(path, tracker, class);
             Path_Raise_Confidence(path, confidence);
+
+            // For Stitch.c: scene maxStill hid the object, which is still in view
+            if (cJSON_IsTrue(cJSON_GetObjectItem(tracker, "hidden")))
+                cJSON_AddTrueToObject(path, "hidden");
 
             // Update other final metadata
             cJSON* pathAnomalyItem = cJSON_GetObjectItem(tracker, "anomaly");
@@ -674,8 +681,9 @@ Check_Anomaly(cJSON* tracker) {
     }
 
     // Direction checks (horizontal/vertical)
+    // From the entry position, as dx/dy start over when an object wakes from stillness
     char* horizontal = cJSON_GetObjectItem(normal, "horizontal") ? cJSON_GetObjectItem(normal, "horizontal")->valuestring : NULL;
-    int dx = cJSON_GetObjectItem(tracker, "dx") ? cJSON_GetObjectItem(tracker, "dx")->valueint : 0;
+    int dx = cx - bx;
     if (horizontal && strcmp(horizontal, "Left") == 0 && dx > 0) {
 		//LOG("%s",text);
         Fire_Anomaly();
@@ -690,7 +698,7 @@ Check_Anomaly(cJSON* tracker) {
     }
 
     char* vertical = cJSON_GetObjectItem(normal, "vertical") ? cJSON_GetObjectItem(normal, "vertical")->valuestring : NULL;
-    int dy = cJSON_GetObjectItem(tracker, "dy") ? cJSON_GetObjectItem(tracker, "dy")->valueint : 0;
+    int dy = cy - by;
     if (vertical && strcmp(vertical, "Up") == 0 && dy > 0) {
         //LOG("Wrong way: Down");
         Fire_Anomaly();
@@ -829,6 +837,7 @@ void Tracker_Data(cJSON *tracker, int timer) {
     cJSON_DeleteItemFromObject(tracker, "previousTimestamp");
     cJSON_DeleteItemFromObject(tracker, "maxIdle");
     cJSON_DeleteItemFromObject(tracker, "hidden");
+    cJSON_DeleteItemFromObject(tracker, "resumed");
     cJSON_DeleteItemFromObject(tracker, "entryX");
     cJSON_DeleteItemFromObject(tracker, "entryY");
 
@@ -958,11 +967,13 @@ void Publish_Path( cJSON* path ){
 		cJSON_Delete(path);
 		return;
 	}
-	// Strip internal 't' timestamps from path points and the path's classConfidence (used for
-	// stitching, not needed in published data)
+	// Strip internal 't' timestamps from path points and the path's classConfidence, hidden and
+	// resumed (used for stitching, not needed in published data)
 	for (cJSON* pt = pathArray->child; pt != NULL; pt = pt->next)
 		cJSON_DeleteItemFromObject(pt, "t");
 	cJSON_DeleteItemFromObject(path, "classConfidence");
+	cJSON_DeleteItemFromObject(path, "hidden");
+	cJSON_DeleteItemFromObject(path, "resumed");
     char topic[128];
 	snprintf(topic, sizeof(topic), "path/%s", ACAP_DEVICE_Prop("serial"));
 	MQTT_Publish_JSON(topic, path, 0, 0);

@@ -26,6 +26,7 @@
 #define LOG_TRACE(fmt, args...) {}
 
 #define IDLE_THRESHOLD_PCT 50
+#define MIN_SAMPLE_DISTANCE 10 // the messages' distance is in 1/100 of the view: a shorter step is 0
 #define DIRECTION_CHANGE_THRESHOLD_RAD (M_PI / 4) // 45 degrees
 // Evict a track only after scenes stop mentioning its id. A listed repeat
 // (updated=false) keeps the same identity: timestamp stays at the last accepted
@@ -113,6 +114,7 @@ typedef struct {
     bool idle;
     bool sleep;
     bool still; // asleep because the box did not move: any box movement wakes it
+    bool resumed; // this segment goes on after a hide (TRACKER_HIDE): the object was in view all the time
     od_box_t anchors[2]; // box at its last movement, in frames that the scene filter rejects [0] and passes [1]
     double box_moved_at; // monotonic ms of the last movement, -INFINITY before the first one
     int entry_cx, entry_cy; // where it came into view: bx/by, but kept when it wakes from stillness
@@ -624,9 +626,11 @@ static void queue_tracker(GList **trackers, detection_cache_entry_t *entry, trac
     cJSON_AddStringToObject(obj, "id", entry->id);
     Lens_Add_To_Payload(obj, entry->lens > 0 ? entry->lens : 1);
     cJSON_AddBoolToObject(obj, "active", event != TRACKER_EXIT && event != TRACKER_HIDE);
-    /* For the anomaly entry/exit areas only: Tracker_Data removes these before it publishes */
+    /* For the anomaly checks and path stitching only: Tracker_Data removes these before it publishes */
     if (event == TRACKER_HIDE)
         cJSON_AddTrueToObject(obj, "hidden");
+    if (entry->resumed)
+        cJSON_AddTrueToObject(obj, "resumed");
     if (entry->entry_cx != entry->bx || entry->entry_cy != entry->by) {
         cJSON_AddNumberToObject(obj, "entryX", entry->entry_cx);
         cJSON_AddNumberToObject(obj, "entryY", entry->entry_cy);
@@ -696,16 +700,19 @@ static bool box_shifted(const od_box_t *from, const od_box_t *to, int threshold)
 /* Whether the box moved with this frame. The box of a detection that the scene filter rejects
  * can be off by more than the threshold, so frames are only compared with earlier ones that
  * the filter treated the same: a thing whose score goes up and down does not move by that.
- * A small shift between rejected frames keeps a visible object, as a person who moves at a
- * low score stays, but does not show a hidden one. */
+ * A movement seen in one kind of frame makes the other kind's box outdated, so that one
+ * starts over. A small shift between rejected frames keeps a visible object, as a person who
+ * moves at a low score stays, but does not show a hidden one. */
 static bool note_box(detection_cache_entry_t *entry, const od_box_t *box, bool passes,
                      bool significant, int threshold, double mono) {
     od_box_t *anchor = &entry->anchors[passes];
     bool hidden = entry->sleep && entry->still;
     bool moved = significant ||
                  ((passes || !hidden) && anchor->seen && box_shifted(anchor, box, threshold));
-    if (significant) entry->anchors[!passes].seen = false;  // it was for the place it left
-    if (moved) entry->box_moved_at = mono;
+    if (moved) {
+        entry->anchors[!passes].seen = false;   // it was for the place the object left
+        entry->box_moved_at = mono;
+    }
     if (moved || !anchor->seen) *anchor = *box;
     return moved;
 }
@@ -737,6 +744,7 @@ static cJSON* build_detections_json(const od_lens_t *L, GHashTable *cache, GList
             // End this path before a later frame can reuse the id on wake.
             entry->still = entry->active && !idle_out;
             queue_tracker(tracker_list, entry, entry->still ? TRACKER_HIDE : TRACKER_EXIT);
+            if (entry->still) entry->resumed = true;    // the next segment, if there is one
             entry->sleep = entry->active;
         }
         cJSON *obj = cJSON_CreateObject();
@@ -971,7 +979,8 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
         bool from_still = false;    // it wakes from stillness: it did not come into view here
         bool still_idle = false;    // and by a small box movement: idle goes on
         od_box_t box = { true, rx, ry, rw, rh };
-        bool moved = false;
+        float step = 0;             // from the segment's last sampled point
+        bool moved = false;         // a significant movement
         if (!entry) {
             entry = calloc(1, sizeof(*entry));
             if (!entry) {
@@ -997,7 +1006,11 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
                 new_segment = true;
             }
         } else {
-            moved = calc_distance(entry->idle_cx, entry->idle_cy, cx, cy) >= IDLE_THRESHOLD_PCT;
+            // A small wake keeps the idle reference, so that can be away from where the segment
+            // starts. Going far enough from either of them is a significant movement.
+            step = calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
+            moved = step >= IDLE_THRESHOLD_PCT ||
+                    calc_distance(entry->idle_cx, entry->idle_cy, cx, cy) >= IDLE_THRESHOLD_PCT;
             bool box_moved = note_box(entry, &box, valid, moved, L->still_threshold, mono);
             bool left_cutoff = L->cutoff_active && entry->valid &&
                                inside_cutoff(L, entry->cx, entry->cy) && !inside_cutoff(L, cx, cy);
@@ -1014,18 +1027,22 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
             new_segment = left_cutoff || visible_again || woken;
         }
 
+        // A movement can end idle right next to where a small wake started the segment. That is
+        // no point of its own: its time belongs to the birth position.
+        bool sampled = moved && step >= MIN_SAMPLE_DISTANCE;
         if (new_segment) {
             begin_segment(entry, now, cx, cy, rx, ry, rw, rh);
             if (!from_still) {
                 entry->entry_cx = cx;
                 entry->entry_cy = cy;
+                entry->resumed = false;
             }
             entry->sleep = entry->still = box_is_still(L, entry, mono);
-        } else if (moved) {
+        } else if (sampled) {
             distinct_direction_change(entry, cx, cy);
             if (entry->distance == 0)
                 entry->birth_dwell = fmax(0.0, (now - entry->birthTime) / 1000.0);
-            entry->distance += calc_distance(entry->prev_cx, entry->prev_cy, cx, cy);
+            entry->distance += step;
             if (entry->age > 1)
                 entry->speed = floor((entry->distance / entry->age) + 0.5);
             if (entry->speed > entry->maxSpeed)
@@ -1066,7 +1083,7 @@ static void VOD_Data(int lens, const vod_object_t *objects, size_t num_objects, 
         free(entry->attributes);
         entry->attributes = clone_attributes(obj->attributes, obj->num_attributes, &entry->num_attributes);
         // Deliver a final movement before build_detections_json queues the exit.
-        if (new_segment ? obj->active : moved && entry->active)
+        if (new_segment ? obj->active : sampled && entry->active)
             queue_tracker(&pending_tracker_callbacks, entry, TRACKER_UPDATE);
         entry->active = obj->active;
     }

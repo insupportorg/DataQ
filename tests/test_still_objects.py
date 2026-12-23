@@ -1,8 +1,8 @@
 """Objects whose box never moves are hidden. python tests/test_still_objects.py
 
 Runs the production VOD_Data and update_trackers on a fake clock with scene maxStill, passes
-the messages through Tracker_Data and Check_Anomaly in main.c, and reads the tracker messages
-and detections lists they publish.
+the messages through Tracker_Data, Check_Anomaly and ProcessPaths in main.c, and reads the tracker
+messages and detections lists they publish and the paths they hand to stitching.
 """
 from native_harness import APP, GLIB_STUBS, LENS_PAYLOAD, function, run
 
@@ -18,6 +18,11 @@ body = body.replace(function(source, "static double get_monotonic_ms("),
 main = (APP / "main.c").read_text(encoding="utf-8-sig")
 anomaly = "void " + function(main, "Check_Anomaly(cJSON* tracker)")
 tracker_data = function(main, "void Tracker_Data(")
+paths = "\n".join(function(main, signature) for signature in (
+    "static void Path_Add_Box_From(", "static void Path_Add_Box(",
+    "static int Path_Tracker_Confidence(", "static void Path_Raise_Confidence(",
+    "static void Path_Update_Class(", "cJSON* ProcessPaths(",
+))
 
 run(r'''
 #include <math.h>
@@ -51,18 +56,19 @@ static int Lens_Valid(int lens) { return lens == 1; }
 static cJSON* Lens_Get(int lens, const char *key) { (void)lens; (void)key; return anomaly_settings ? cJSON_Parse(anomaly_settings) : NULL; }
 static cJSON* ACAP_STATUS_Object(const char *group, const char *name) { (void)group; (void)name; return NULL; }
 static void ACAP_STATUS_SetObject(const char *group, const char *name, cJSON *data) { (void)group; (void)name; cJSON_Delete(data); }
-static cJSON* ProcessPaths(cJSON *tracker) { (void)tracker; return NULL; }
-static void Stitch_Path(cJSON *path) { (void)path; }
+static cJSON *PathCache, *last_path;   /* the last path that ended */
+static void Stitch_Path(cJSON *path) { if (path) { cJSON_Delete(last_path); last_path = path; } }
+static double ACAP_DEVICE_Timestamp(void) { return fake_now; }
 static int GeoSpace_Active(int lens) { (void)lens; return 0; }
 static int GeoSpace_transform(int lens, int x, int y, double *lat, double *lon) { (void)lens; (void)x; (void)y; (void)lat; (void)lon; return 0; }
 static int MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
     (void)topic; (void)qos; (void)retained;
-    CHECK(!cJSON_GetObjectItem(payload, "hidden"));   /* internal to the anomaly areas */
+    CHECK(!cJSON_GetObjectItem(payload, "hidden") && !cJSON_GetObjectItem(payload, "resumed"));   /* internal */
     CHECK(!cJSON_GetObjectItem(payload, "entryX") && !cJSON_GetObjectItem(payload, "entryY"));
     return 1;
 }
 static void Trackers_Snapshot_Keep(cJSON *tracker);
-''' + anomaly + "\n" + tracker_data + r'''
+''' + paths + "\n" + anomaly + "\n" + tracker_data + r'''
 
 static int count, active, listed;   /* tracker messages, the last one's active, last list's size */
 static double birth, idle, distance;
@@ -113,6 +119,12 @@ static void configure(const char *json) {
     ObjectDetection_Config(1, scene, NULL);
     cJSON_Delete(scene);
     count = active = listed = alarms = 0;
+    cJSON_Delete(last_path);
+    last_path = NULL;
+}
+static int path_points(void) { return cJSON_GetArraySize(cJSON_GetObjectItem(last_path, "path")); }
+static double path_point(int i, const char *key) {
+    return cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(last_path, "path"), i), key)->valuedouble;
 }
 /* The same box every 500 ms with the 1 s timer, in (from, to] */
 static void hold(double from, double to, int x, int y, int w, int h) {
@@ -263,6 +275,30 @@ int main(void) {
     box(t + 20100, 465, 400, 50, 200);
     CHECK(count == 3 && active && birth == t + 20100);
 
+    /* A small movement seen in one kind of frame makes the box of the other kind outdated. It
+     * does not show a hidden object later, */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 410, 400, 50, 200);
+    observe(t + 200, "human", 40, 410, 400, 50, 200, true);
+    for (int i = 0; i <= 15; i++) observe(t + 300 + i * 1000, "human", 40, 430, 400, 50, 200, true);
+    CHECK(count == 2 && !active);
+    box(t + 40000, 430, 400, 50, 200);
+    CHECK(count == 2 && listed == 0);
+    box(t + 40100, 435, 400, 50, 200);
+    CHECK(count == 3 && active && birth == t + 40100);
+    /* nor keep a visible one */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 410, 400, 50, 200);
+    observe(t + 200, "human", 40, 410, 400, 50, 200, true);
+    box(t + 300, 440, 400, 50, 200);
+    hold(t + 300, t + 9800, 440, 400, 50, 200);
+    CHECK(active);
+    observe(t + 10000, "human", 40, 440, 400, 50, 200, true);
+    box(t + 10400, 440, 400, 50, 200);
+    CHECK(!active);
+
     /* The first boxes of a new track can be far off while they are rejected. The object starts
      * from the first one that passes, whatever the distance to and between those before it. */
     configure("{\"confidence\":60,\"cog\":1,\"maxStill\":10}");
@@ -313,6 +349,54 @@ int main(void) {
     CHECK(active && idle > 0 && distance == 0);
     box(t + 300, 460, 400, 50, 200);
     CHECK(count == 2 && idle == 0 && birth == t + 100 && distance == 3);
+
+    /* Going far enough from where a small wake started the segment is a movement too, although
+     * it leads back past the idle reference. */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 460, 400, 50, 200);
+    box(t + 200, 495, 400, 50, 200);
+    hold(t + 200, t + 12200, 495, 400, 50, 200);
+    CHECK(count >= 2 && !active);
+    box(t + 13000, 500, 400, 50, 200);
+    CHECK(active && idle > 10 && distance == 0);
+    int woken = count;
+    for (int x = 490; x > 450; x -= 10) box(t + 13000 + (500 - x) * 10, x, 400, 50, 200);
+    CHECK(count == woken && idle > 10);
+    box(t + 13500, 450, 400, 50, 200);
+    CHECK(count == woken + 1 && idle == 0 && distance == 5);
+
+    /* Paths: a step that ends idle right next to the birth is no point of its own. The time
+     * spent there belongs to the birth position. */
+    publishPath = 1;
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    box(t, 400, 400, 50, 200);
+    box(t + 100, 445, 400, 50, 200);
+    CHECK(count == 1 && active && idle > 0);
+    box(t + 200, 452, 400, 50, 200);
+    CHECK(count == 1);
+    for (int i = 1; i <= 16; i++) box(t + 200 + i * 500, 452, 400, 50, 200);
+    box(t + 8700, 510, 400, 50, 200);
+    CHECK(count == 2 && idle == 0 && distance == 6);
+    box(t + 9700, 570, 400, 50, 200);
+    gone(t + 9800);
+    CHECK(!active && path_points() == 3);
+    CHECK(path_point(0, "x") == 470 && path_point(0, "d") == 8.6 && path_point(1, "x") == 535);
+    CHECK(cJSON_GetObjectItem(last_path, "dwell")->valuedouble == 8.6);
+    /* It was never hidden, so stitching may use both ends */
+    CHECK(!cJSON_GetObjectItem(last_path, "hidden") && !cJSON_GetObjectItem(last_path, "resumed"));
+
+    /* Stitching is told which end of a path is a hide or a wake from one */
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    for (int i = 0; i <= 4; i++) box(t + i * 100, 100 + 60 * i, 400, 50, 200);
+    hold(t + 400, t + 11400, 340, 400, 50, 200);
+    CHECK(!active && path_points() == 4);
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(last_path, "hidden")) && !cJSON_GetObjectItem(last_path, "resumed"));
+    for (int i = 0; i <= 3; i++) box(t + 20000 + i * 100, 345 + 60 * i, 400, 50, 200);
+    gone(t + 20400);
+    CHECK(!active && path_points() == 4);
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(last_path, "resumed")) && !cJSON_GetObjectItem(last_path, "hidden"));
+    publishPath = 0;
 
     /* One step per wake keeps a slow walker moving even past maxIdle. */
     configure("{\"confidence\":60,\"maxStill\":10,\"maxIdle\":60}");
@@ -406,6 +490,19 @@ int main(void) {
     box(t + 99000, 500, 400, 50, 200);
     box(t + 99100, 505, 400, 50, 200);
     CHECK(active && strcmp(reason, "Invalid entry") == 0);
+    /* The direction is the one since it came into view, not since it woke */
+    anomaly_settings = "{\"humans\":{\"settings\":{\"horizontal\":\"Right\",\"vertical\":\"Down\"}}}";
+    configure("{\"confidence\":60,\"maxStill\":10}");
+    for (int i = 0; i <= 10; i++) box(t + i * 100, 100 + 40 * i, 300 + 10 * i, 50, 200);
+    hold(t + 1000, t + 13000, 500, 400, 50, 200);
+    CHECK(!active);
+    box(t + 14000, 505, 405, 50, 200);
+    hold(t + 14000, t + 18000, 500, 400, 50, 200);
+    CHECK(active && !reason[0] && alarms == 0);
+    box(t + 18100, 90, 400, 50, 200);
+    CHECK(strcmp(reason, "Wrong way") == 0);
+    anomaly_settings = "{\"humans\":{\"common\":[{\"x1\":50,\"x2\":200,\"y1\":400,\"y2\":600}],\"settings\":{\"idle\":30}}}";
+
     /* An object that maxIdle hides exits and enters as before */
     configure("{\"confidence\":60,\"maxIdle\":10}");
     for (int i = 0; i <= 10; i++) box(t + i * 100, 100 + 40 * i, 400, 50, 200);
@@ -414,6 +511,8 @@ int main(void) {
     box(t + 22000, 560, 400, 50, 200);
     CHECK(active && strcmp(reason, "Invalid entry") == 0);
     anomaly_settings = NULL;
+    cJSON_Delete(last_path);
+    cJSON_Delete(PathCache);
 
     puts("PASS: still objects stay hidden, and small box movements show and keep the others.");
     return 0;
