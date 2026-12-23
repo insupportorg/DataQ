@@ -144,6 +144,31 @@
                                             </select>
                                         </div>
                                         <div class="mb-3">
+                                            <label for="scene-maxStill" class="form-label">Hide still objects after</label>
+                                            <select class="form-select" id="scene-maxStill">
+                                                <option value="0">Never</option>
+                                                <option value="10">10s</option><option value="30">30s</option>
+                                                <option value="60">1m</option><option value="120">2m</option>
+                                                <option value="180">3m</option><option value="300">5m</option>
+                                                <option value="600">10m</option><option value="1800">30m</option>
+                                                <option value="3600">1h</option>
+                                            </select>
+                                            <div class="form-text">Hides things mistaken for people, such as unused gym machines. New objects stay hidden until they first move. Leave Max idle at Forever to keep people who exercise in one place.</div>
+                                        </div>
+                                        <div class="mb-3">
+                                            <label for="scene-stillThreshold" class="form-label">Still threshold</label>
+                                            <select class="form-select" id="scene-stillThreshold">
+                                                <option value="1">0.1% of the image</option>
+                                                <option value="2">0.2% of the image</option>
+                                                <option value="3">0.3% of the image</option>
+                                                <option value="5">0.5% of the image</option>
+                                                <option value="10">1% of the image</option>
+                                                <option value="20">2% of the image</option>
+                                                <option value="30">3% of the image</option>
+                                            </select>
+                                            <div class="form-text">A side of the bounding box must move more than this to count as movement.</div>
+                                        </div>
+                                        <div class="mb-3">
                                             <label for="scene-cog" class="form-label">Center of Gravity</label>
                                             <select class="form-select" id="scene-cog">
                                                 <option value="0">Center of object</option>
@@ -231,12 +256,26 @@ $(document).ready(function () {
     });
 });
 
+/* Selects a value that can also be set through the API: one that the list lacks gets its own
+ * option, as an empty selection would be saved as null. */
+function selectSetting(selector, value, label) {
+    const select = $(selector);
+    select.find('option[data-custom]').remove();   /* another lens's value */
+    const listed = select.find('option').toArray().some(function (o) { return o.value === String(value); });
+    if (!listed) select.append($('<option>').attr('data-custom', '').val(value).text(label));
+    select.val(String(value));
+}
+
 /* The scene settings, zones and video of the selected lens */
 function showLensSettings() {
     $('#scene-confidence').val(app.settings.scene.confidence);
     $('#scene-rotation').val(app.settings.scene.rotation);
     $('#scene-cog').val(app.settings.scene.cog);
     $('#scene-maxIdle').val(app.settings.scene.maxIdle);
+    const maxStill = app.settings.scene.maxStill || 0;
+    selectSetting('#scene-maxStill', maxStill, maxStill + 's');
+    const stillThreshold = app.settings.scene.stillThreshold ?? 2;
+    selectSetting('#scene-stillThreshold', stillThreshold, stillThreshold / 10 + '% of the image');
 
     /* Load zone data */
     const aoiPts = app.settings.scene.aoi_polygon;
@@ -448,6 +487,8 @@ $('#btn-save').click(function () {
     app.settings.scene.rotation   = parseInt($('#scene-rotation').val());
     app.settings.scene.cog        = parseInt($('#scene-cog').val());
     app.settings.scene.maxIdle    = parseInt($('#scene-maxIdle').val());
+    app.settings.scene.maxStill   = parseInt($('#scene-maxStill').val());
+    app.settings.scene.stillThreshold = parseInt($('#scene-stillThreshold').val());
     DataQLens.save({ scene: app.settings.scene })
         .done(function () { showToast('Settings saved', 'info'); })
         .fail(function () { showToast('Save failed', 'danger'); });

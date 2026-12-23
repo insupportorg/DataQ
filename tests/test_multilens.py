@@ -31,6 +31,8 @@ start = source.index(start_marker) + len(start_marker)
 body = source[start:source.index("int ObjectDetection_Init(")]
 clock = function(source, "static double get_epoch_ms(")
 body = body.replace(clock, "static double fake_now;\nstatic double get_epoch_ms() { return fake_now; }")
+body = body.replace(function(source, "static double get_monotonic_ms("),
+                    "static double get_monotonic_ms() { return fake_now; }")
 
 run(PREAMBLE + r'''
 #include "ObjectDetection.h"
@@ -216,6 +218,33 @@ int main(void) {
     CHECK(count == 1 && cJSON_IsTrue(cJSON_GetObjectItem(published[0], "stitched")));
     CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(published[0], "path")) == 6);
     CHECK(g_list_length(held_paths) == 1);
+
+    /* Someone hidden by maxStill is still in view, so the path of a passer-by is not a
+     * re-emergence, whichever ends first. */
+    cJSON *passer = walk(3, 450, 900, 4), *hidden = walk(3, 100, 400, 1);
+    Stitch_Settings(3, settings);
+    cJSON_AddTrueToObject(hidden, "hidden");
+    Stitch_Path(passer);
+    CHECK(count == 1 && g_list_length(held_paths) == 2);
+    Stitch_Path(hidden);
+    CHECK(count == 2 && published[1] == hidden && !cJSON_GetObjectItem(hidden, "stitched"));
+    /* Nor does someone who moves again come out from behind anything */
+    cJSON *resumed = walk(3, 450, 900, 24);
+    cJSON_AddTrueToObject(resumed, "resumed");
+    Stitch_Path(walk(3, 100, 400, 21));
+    Stitch_Path(resumed);
+    CHECK(count == 3 && published[2] == resumed && !cJSON_GetObjectItem(resumed, "stitched"));
+    /* The other end of such a path still stitches: lost behind something, then resting in view */
+    cJSON *rested = walk(3, 450, 600, 24);
+    cJSON_AddTrueToObject(rested, "hidden");
+    Stitch_Path(rested);
+    CHECK(count == 4 && cJSON_IsTrue(cJSON_GetObjectItem(published[3], "stitched")));
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(published[3], "hidden")));   /* published, not held for more */
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(published[3], "path")) == 6);
+    Stitch_Settings(3, settings);   /* releases the passer-by */
+    CHECK(count == 5 && published[4] == passer && g_list_length(held_paths) == 1);
+    for (int i = 1; i < count; i++) cJSON_Delete(published[i]);
+    count = 1;
 
     /* New lens 2 settings release lens 2's held path as it was, and leave lens 1 alone */
     Stitch_Path(walk(1, 100, 400, 20));
